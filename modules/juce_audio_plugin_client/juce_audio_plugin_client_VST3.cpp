@@ -1263,6 +1263,12 @@ public:
                                                     [[maybe_unused]] Vst::ParamID& resultID) override
     {
        #if JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS
+        if (! isPositiveAndBelow ((int) channel, (int) std::size (midiControllerToParameter))
+            || ! isPositiveAndBelow ((int) midiControllerNumber, (int) std::size (midiControllerToParameter[0])))
+        {
+            return kResultFalse;
+        }
+
         resultID = midiControllerToParameter[channel][midiControllerNumber];
         return kResultTrue; // Returning false makes some hosts stop asking for further MIDI Controller Assignments
        #else
@@ -1595,11 +1601,13 @@ private:
         if (host == nullptr)
             return false;
 
-        Vst::String128 name;
+        Vst::String128 name{};
 
         if (host->getName (name) != kResultOk)
             return false;
 
+        // Hosts may fill the buffer with a long name, leaving no terminator
+        name[std::size (name) - 1] = 0;
         const auto hostName = toString (name);
         return hostName.contains ("Blue Cat's VST3 Host");
     }
@@ -3021,17 +3029,23 @@ public:
             MemoryBlock block (static_cast<size_t> (size));
 
             // turns out that Cubase 9 might give you the incorrect stream size :-(
-            Steinberg::int32 bytesRead = 1;
-            int len;
+            size_t len = 0;
 
-            for (len = 0; bytesRead > 0 && len < static_cast<int> (block.getSize()); len += bytesRead)
-                if (state->read (block.getData(), static_cast<int32> (block.getSize()), &bytesRead) != kResultOk)
+            while (len < block.getSize())
+            {
+                const auto remaining = (Steinberg::int32) (block.getSize() - len);
+                Steinberg::int32 bytesRead = 0;
+
+                if (state->read (addBytesToPointer (block.getData(), len), remaining, &bytesRead) != kResultOk || bytesRead <= 0)
                     break;
+
+                len += (size_t) jmin (bytesRead, remaining);
+            }
 
             if (len == 0)
                 return false;
 
-            block.setSize (static_cast<size_t> (len));
+            block.setSize (len);
 
             // Adobe Audition CS6 hack to avoid trying to use corrupted streams:
             if (detail::PluginUtilities::getHostType().isAdobeAudition())
@@ -3061,7 +3075,7 @@ public:
                 if (bytesRead <= 0 || (status != kResultTrue && ! detail::PluginUtilities::getHostType().isWavelab()))
                     break;
 
-                allData.write (buffer, static_cast<size_t> (bytesRead));
+                allData.write (buffer, (size_t) jmin (bytesRead, (Steinberg::int32) bytesPerBlock));
             }
         }
 
@@ -3516,8 +3530,11 @@ public:
         auto numInputBuses  = pluginInstance->getBusCount (true);
         auto numOutputBuses = pluginInstance->getBusCount (false);
 
-        if (numIns > numInputBuses || numOuts > numOutputBuses)
+        if (! isPositiveAndNotGreaterThan ((int) numIns, numInputBuses)
+            || ! isPositiveAndNotGreaterThan ((int) numOuts, numOutputBuses))
+        {
             return kResultFalse;
+        }
 
         // see the following documentation to understand the correct way to react to this callback
         // https://steinbergmedia.github.io/vst3_doc/vstinterfaces/classSteinberg_1_1Vst_1_1IAudioProcessor.html#ad3bc7bac3fd3b194122669be2a1ecc42
@@ -3741,6 +3758,14 @@ public:
         if ((processSetup.symbolicSampleSize == Vst::kSample64) != pluginInstance->isUsingDoublePrecision())
             return kResultFalse;
 
+        // The AudioProcessor and the channel remapping buffers are prepared for blocks up to this size
+        if (! isPositiveAndNotGreaterThan ((int) data.numSamples, preparedBlockSize))
+        {
+            // If this is hit, the host is trying to process more samples than it told us to prepare
+            jassertfalse;
+            return kResultFalse;
+        }
+
         if (data.processContext != nullptr)
         {
             processContext = *data.processContext;
@@ -3954,6 +3979,7 @@ private:
 
         bufferMapper.updateFromProcessor (p);
         bufferMapper.prepare (bufferSize);
+        preparedBlockSize = jmax (0, bufferSize);
     }
 
     //==============================================================================
@@ -4030,6 +4056,7 @@ private:
 
     MidiBuffer midiBuffer;
     ClientBufferMapper bufferMapper;
+    int preparedBlockSize = 0;
 
     bool active = false;
 
