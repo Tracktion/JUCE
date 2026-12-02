@@ -622,7 +622,12 @@ public:
 
     void run (uint32_t numSteps)
     {
-        // If this is hit, the host is trying to process more samples than it told us to prepare
+        if ((uint32_t) std::numeric_limits<int>::max() < numSteps)
+        {
+            jassertfalse;
+            return;
+        }
+
         jassert (static_cast<int> (numSteps) <= processor->getBlockSize());
 
         midi.clear();
@@ -1550,16 +1555,17 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor (uint32_t index)
 
             const lv2_shared::NumericAtomParser parser { *mapFeature };
             const auto blockLengthUrid = mapFeature->map (mapFeature->handle, LV2_BUF_SIZE__maxBlockLength);
-            const auto blockSize = parser.parseNumericOption<int64_t> (findMatchingOption (options, blockLengthUrid));
+            const auto blockSize = parser.parseNumericOption<double> (findMatchingOption (options, blockLengthUrid));
 
-            if (! blockSize.has_value())
+            // The comparisons are made before converting, as the option may hold any floating point value
+            if (! blockSize.has_value() || ! (1.0 <= *blockSize && *blockSize <= (double) std::numeric_limits<int>::max()))
             {
-                // The host doesn't specify a maximum block size
+                // The host doesn't specify a valid maximum block size
                 jassertfalse;
                 return nullptr;
             }
 
-            return new LV2PluginInstance { sampleRate, *blockSize, pathToBundle, *mapFeature };
+            return new LV2PluginInstance { sampleRate, (int64_t) *blockSize, pathToBundle, *mapFeature };
         },
         [] (LV2_Handle instance, uint32_t port, void* data)
         {
@@ -1621,13 +1627,13 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor (uint32_t index)
     return &descriptor;
 }
 
-static std::optional<float> findScaleFactor (const LV2_URID_Map* symap, const LV2_Options_Option* options)
+static std::optional<float> findScaleFactor (const LV2_URID_Map& symap, const LV2_Options_Option* options)
 {
-    if (options == nullptr || symap == nullptr)
+    if (options == nullptr)
         return {};
 
-    const lv2_shared::NumericAtomParser parser { *symap };
-    const auto scaleFactorUrid = symap->map (symap->handle, LV2_UI__scaleFactor);
+    const lv2_shared::NumericAtomParser parser { symap };
+    const auto scaleFactorUrid = symap.map (symap.handle, LV2_UI__scaleFactor);
     const auto* scaleFactorOption = findMatchingOption (options, scaleFactorUrid);
     return parser.parseNumericOption<float> (scaleFactorOption);
 }
@@ -1888,7 +1894,20 @@ LV2_SYMBOL_EXPORT const LV2UI_Descriptor* lv2ui_descriptor (uint32_t index)
             auto* resizeFeature = findMatchingFeatureData<const LV2UI_Resize*> (features, LV2_UI__resize);
 
             const auto* symap = findMatchingFeatureData<const LV2_URID_Map*> (features, LV2_URID__map);
-            const auto scaleFactor = findScaleFactor (symap, findMatchingFeatureData<const LV2_Options_Option*> (features, LV2_OPTIONS__options));
+
+            if (symap == nullptr)
+            {
+                jassertfalse;
+                return nullptr;
+            }
+
+            if (widget == nullptr)
+            {
+                jassertfalse;
+                return nullptr;
+            }
+
+            const auto scaleFactor = findScaleFactor (*symap, findMatchingFeatureData<const LV2_Options_Option*> (features, LV2_OPTIONS__options));
 
             return new LV2UIInstance { pluginUri,
                                        bundlePath,
