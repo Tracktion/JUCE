@@ -87,14 +87,19 @@ void VST3PluginFormatHeadless::createARAFactoryAsync (const PluginDescription& d
     {
         jassertfalse;
         callback ({ {}, "The provided plugin does not support ARA features" });
+        return;
     }
 
-    const File file (description.fileOrIdentifier);
-    auto handle = RefCountedDllHandle::getHandle (file.getFullPathName());
-    auto pluginFactory = handle->getPluginFactory();
-    const auto* pluginName = description.name.toRawUTF8();
+    for (const auto& file : getLibraryPaths (*this, description.fileOrIdentifier))
+    {
+        if (auto factory = ::juce::getARAFactory (RefCountedDllHandle::getHandle (file), description.name))
+        {
+            callback ({ ARAFactoryWrapper { std::move (factory) }, {} });
+            return;
+        }
+    }
 
-    callback ({ ARAFactoryWrapper { ::juce::getARAFactory (pluginFactory.get(), pluginName) }, {} });
+    callback ({});
 }
 
 void VST3PluginFormatHeadless::createPluginInstance (const PluginDescription& description,
