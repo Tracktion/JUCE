@@ -599,6 +599,9 @@ public:
 
                     input->setPosition (chunkEnd + (chunkEnd & 1)); // (chunks should be aligned to an even byte address)
                 }
+
+                if (! hasGotData)
+                    lengthInSamples = 0;
             }
         }
 
@@ -609,17 +612,8 @@ public:
     }
 
     //==============================================================================
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
-        clearSamplesBeyondAvailableLength (destSamples, numDestChannels, startOffsetInDestBuffer,
-                                           startSampleInFile, numSamples, lengthInSamples);
-
-        if (numSamples <= 0)
-            return true;
-
-        input->setPosition (dataChunkStart + startSampleInFile * bytesPerFrame);
-
         constexpr int stackBufferSize = 480 * 3 * 4; // (keep this a multiple of 3)
         char stackBuffer[stackBufferSize];
         HeapBlock<char> heapBuffer;
@@ -628,11 +622,13 @@ public:
             heapBuffer.malloc ((size_t) bytesPerFrame);
 
         auto* tempBuffer = heapBuffer != nullptr ? heapBuffer.getData() : stackBuffer;
-        const auto tempBufSize = jmax (stackBufferSize, bytesPerFrame);
+        const auto maxFramesPerBlock = jmax (stackBufferSize, bytesPerFrame) / bytesPerFrame;
 
-        while (numSamples > 0)
+        input->setPosition (dataChunkStart + startSampleInFile * bytesPerFrame);
+
+        while (destChannels.getNumFramesRemaining() > 0)
         {
-            const int numThisTime = jmin (tempBufSize / bytesPerFrame, numSamples);
+            const auto numThisTime = (int) jmin ((int64) maxFramesPerBlock, destChannels.getNumFramesRemaining());
             const int bytesRead = input->read (tempBuffer, numThisTime * bytesPerFrame);
 
             if (bytesRead < numThisTime * bytesPerFrame)
@@ -642,33 +638,39 @@ public:
             }
 
             if (littleEndian)
-                copySampleData<AudioData::LittleEndian> (bitsPerSample, usesFloatingPointData,
-                                                         destSamples, startOffsetInDestBuffer, numDestChannels,
-                                                         tempBuffer, (int) numChannels, numThisTime);
+            {
+                copySampleData<AudioData::LittleEndian> (bitsPerSample,
+                                                         usesFloatingPointData,
+                                                         destChannels,
+                                                         tempBuffer,
+                                                         (int) numChannels,
+                                                         numThisTime);
+            }
             else
-                copySampleData<AudioData::BigEndian> (bitsPerSample, usesFloatingPointData,
-                                                      destSamples, startOffsetInDestBuffer, numDestChannels,
-                                                      tempBuffer, (int) numChannels, numThisTime);
-
-            startOffsetInDestBuffer += numThisTime;
-            numSamples -= numThisTime;
+            {
+                copySampleData<AudioData::BigEndian> (bitsPerSample,
+                                                      usesFloatingPointData,
+                                                      destChannels,
+                                                      tempBuffer,
+                                                      (int) numChannels,
+                                                      numThisTime);
+            }
         }
 
         return true;
     }
 
     template <typename Endianness>
-    static void copySampleData (unsigned int numBitsPerSample, bool floatingPointData,
-                                int* const* destSamples, int startOffsetInDestBuffer, int numDestChannels,
+    static void copySampleData (unsigned int numBitsPerSample, bool floatingPointData, ChannelsSlice& dest,
                                 const void* sourceData, int numberOfChannels, int numSamples) noexcept
     {
         switch (numBitsPerSample)
         {
-            case 8:     ReadHelper<AudioData::Int32, AudioData::Int8,  Endianness>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
-            case 16:    ReadHelper<AudioData::Int32, AudioData::Int16, Endianness>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
-            case 24:    ReadHelper<AudioData::Int32, AudioData::Int24, Endianness>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
-            case 32:    if (floatingPointData) ReadHelper<AudioData::Float32, AudioData::Float32, Endianness>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
-                        else                   ReadHelper<AudioData::Int32,   AudioData::Int32,   Endianness>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
+            case 8:     dest.writeInterleavedSamplesFrom<AudioData::Int8,  Endianness> (sourceData, numberOfChannels, numSamples); break;
+            case 16:    dest.writeInterleavedSamplesFrom<AudioData::Int16, Endianness> (sourceData, numberOfChannels, numSamples); break;
+            case 24:    dest.writeInterleavedSamplesFrom<AudioData::Int24, Endianness> (sourceData, numberOfChannels, numSamples); break;
+            case 32:    if (floatingPointData) dest.writeInterleavedSamplesFrom<AudioData::Float32, Endianness> (sourceData, numberOfChannels, numSamples);
+                        else                   dest.writeInterleavedSamplesFrom<AudioData::Int32,   Endianness> (sourceData, numberOfChannels, numSamples);
                         break;
             default:    jassertfalse; break;
         }
@@ -683,9 +685,9 @@ public:
             && bytesPerFrame == (int) (numChannels * bitsPerSample / 8);
     }
 
-    int bytesPerFrame;
-    int64 dataChunkStart;
-    bool littleEndian;
+    int bytesPerFrame = 0;
+    int64 dataChunkStart = 0;
+    bool littleEndian = false;
 
 private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AiffAudioFormatReader)
@@ -727,23 +729,28 @@ public:
     }
 
     //==============================================================================
-    bool write (const int** data, int numSamples) override
+    bool writeSampleData (ConstChannelsSlice& source) override
     {
-        jassert (numSamples >= 0);
-        jassert (data != nullptr && *data != nullptr); // the input must contain at least one channel!
+        jassert (source.getNumChannels() > 0); // the input must contain at least one channel!
 
         if (writeFailed)
             return false;
 
-        auto bytes = numChannels * (size_t) numSamples * bitsPerSample / 8;
+        const auto numSamples = source.getNumFramesRemaining();
+
+        if (numSamples <= 0)
+            return true;
+
+        const auto numSamplesPerChannel = (size_t) numSamples;
+        auto bytes = numChannels * numSamplesPerChannel * bitsPerSample / 8;
         tempBlock.ensureSize (bytes, false);
 
         switch (bitsPerSample)
         {
-            case 8:     WriteHelper<AudioData::Int8,  AudioData::Int32, AudioData::BigEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
-            case 16:    WriteHelper<AudioData::Int16, AudioData::Int32, AudioData::BigEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
-            case 24:    WriteHelper<AudioData::Int24, AudioData::Int32, AudioData::BigEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
-            case 32:    WriteHelper<AudioData::Int32, AudioData::Int32, AudioData::BigEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
+            case 8:     source.readInterleavedSamplesInto<AudioData::Int8,  AudioData::BigEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
+            case 16:    source.readInterleavedSamplesInto<AudioData::Int16, AudioData::BigEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
+            case 24:    source.readInterleavedSamplesInto<AudioData::Int24, AudioData::BigEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
+            case 32:    source.readInterleavedSamplesInto<AudioData::Int32, AudioData::BigEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
             default:    jassertfalse; break;
         }
 
@@ -880,14 +887,9 @@ public:
     {
     }
 
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
-        clearSamplesBeyondAvailableLength (destSamples, numDestChannels, startOffsetInDestBuffer,
-                                           startSampleInFile, numSamples, lengthInSamples);
-
-        if (numSamples <= 0)
-            return true;
+        const auto numSamples = (int) destChannels.getNumFramesRemaining();
 
         if (map == nullptr || ! mappedSection.contains (Range<int64> (startSampleInFile, startSampleInFile + numSamples)))
         {
@@ -896,14 +898,23 @@ public:
         }
 
         if (littleEndian)
-            AiffAudioFormatReader::copySampleData<AudioData::LittleEndian>
-                    (bitsPerSample, usesFloatingPointData, destSamples, startOffsetInDestBuffer,
-                     numDestChannels, sampleToPointer (startSampleInFile), (int) numChannels, numSamples);
+        {
+            AiffAudioFormatReader::copySampleData<AudioData::LittleEndian> (bitsPerSample,
+                                                                            usesFloatingPointData,
+                                                                            destChannels,
+                                                                            sampleToPointer (startSampleInFile),
+                                                                            (int) numChannels,
+                                                                            numSamples);
+        }
         else
-            AiffAudioFormatReader::copySampleData<AudioData::BigEndian>
-                    (bitsPerSample, usesFloatingPointData, destSamples, startOffsetInDestBuffer,
-                     numDestChannels, sampleToPointer (startSampleInFile), (int) numChannels, numSamples);
-
+        {
+            AiffAudioFormatReader::copySampleData<AudioData::BigEndian> (bitsPerSample,
+                                                                         usesFloatingPointData,
+                                                                         destChannels,
+                                                                         sampleToPointer (startSampleInFile),
+                                                                         (int) numChannels,
+                                                                         numSamples);
+        }
         return true;
     }
 
@@ -1080,5 +1091,116 @@ std::unique_ptr<AudioFormatWriter> AiffAudioFormat::createWriterFor (std::unique
                                                     (unsigned int) options.getBitsPerSample(),
                                                     metadata);
 }
+
+//==============================================================================
+//==============================================================================
+#if JUCE_UNIT_TESTS
+
+struct AiffAudioFormatTests final : public UnitTest
+{
+    AiffAudioFormatTests()
+        : UnitTest ("AIFF audio format tests", UnitTestCategories::audio)
+    {}
+
+    void runTest() override
+    {
+        testCase ("A file with a complete SSND chunk can be read", [&]
+        {
+            const auto reader = createReader (createPcm16Aiff());
+            expect (reader != nullptr);
+
+            if (reader == nullptr)
+                return;
+
+            expectEquals ((int) reader->sampleRate, 44100);
+            expectEquals ((int) reader->numChannels, numTestChannels);
+            expectEquals (reader->lengthInSamples, (int64) numTestFrames);
+
+            std::vector<int> left ((size_t) numTestFrames), right ((size_t) numTestFrames);
+            int* const channels[] { left.data(), right.data() };
+            expect (reader->read (channels, numTestChannels, 0, numTestFrames, false));
+
+            for (int frame = 0; frame < numTestFrames; ++frame)
+            {
+                expectEquals (left[(size_t) frame] >> 16, (int) getTestSample (0, frame));
+                expectEquals (right[(size_t) frame] >> 16, (int) getTestSample (1, frame));
+            }
+        });
+
+        testCase ("A file without an SSND chunk has no readable samples", [&]
+        {
+            const auto reader = createReader (createPcm16Aiff (false));
+            expect (reader != nullptr && reader->lengthInSamples == 0);
+        });
+
+        testCase ("A file truncated inside its SSND chunk has no readable samples", [&]
+        {
+            auto aiff = createPcm16Aiff();
+            aiff.setSize (aiff.getSize() - 64);
+
+            const auto reader = createReader (aiff);
+            expect (reader != nullptr && reader->lengthInSamples == 0);
+        });
+    }
+
+private:
+    static constexpr int numTestChannels = 2;
+    static constexpr int numTestFrames = 32;
+
+    static short getTestSample (int channel, int frame)
+    {
+        return (short) ((channel + 1) * 1000 + frame);
+    }
+
+    /*  Creates a minimal 16-bit stereo AIFF file. The COMM chunk always declares numTestFrames
+        frames, even if the SSND chunk is omitted, in order to simulate malformed files.
+    */
+    static MemoryBlock createPcm16Aiff (bool includeSoundData = true)
+    {
+        using namespace AiffFileHelpers;
+
+        constexpr int bytesPerFrame = numTestChannels * 2;
+
+        MemoryOutputStream body;
+        body.writeInt (chunkName ("AIFF"));
+
+        body.writeInt (chunkName ("COMM"));
+        body.writeIntBigEndian (18);
+        body.writeShortBigEndian ((short) numTestChannels);
+        body.writeIntBigEndian (numTestFrames);
+        body.writeShortBigEndian (16);
+
+        // 44100 as an 80-bit extended float
+        const uint8 sampleRateBytes[] { 0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0 };
+        body.write (sampleRateBytes, sizeof (sampleRateBytes));
+
+        if (includeSoundData)
+        {
+            body.writeInt (chunkName ("SSND"));
+            body.writeIntBigEndian (8 + numTestFrames * bytesPerFrame);
+            body.writeIntBigEndian (0);     // offset
+            body.writeIntBigEndian (0);     // block size
+
+            for (int frame = 0; frame < numTestFrames; ++frame)
+                for (int channel = 0; channel < numTestChannels; ++channel)
+                    body.writeShortBigEndian (getTestSample (channel, frame));
+        }
+
+        MemoryOutputStream out;
+        out.writeInt (chunkName ("FORM"));
+        out.writeIntBigEndian ((int) body.getDataSize());
+        out.write (body.getData(), body.getDataSize());
+        return out.getMemoryBlock();
+    }
+
+    static std::unique_ptr<AudioFormatReader> createReader (const MemoryBlock& mb)
+    {
+        return rawToUniquePtr (AiffAudioFormat().createReaderFor (new MemoryInputStream (mb, true), true));
+    }
+};
+
+static AiffAudioFormatTests aiffAudioFormatTests;
+
+#endif
 
 } // namespace juce
