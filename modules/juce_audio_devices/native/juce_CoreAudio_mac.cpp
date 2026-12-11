@@ -36,6 +36,45 @@ namespace juce
 {
 
 //==============================================================================
+// Enable logging for basic lifecycle and error messages
+#ifndef JUCE_COREAUDIO_LOGGING_ENABLED
+ #define JUCE_COREAUDIO_LOGGING_ENABLED 0
+#endif
+
+// Internal use only: enables logging of all CoreAudio device properties for testing
+#ifndef JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES
+ #define JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES 0
+#endif
+
+// Internal use only: makes the aggregate device visible in Audio MIDI Setup for testing
+#ifndef JUCE_INTERNAL_COREAUDIO_PUBLIC_AGGREGATE_DEVICE
+ #define JUCE_INTERNAL_COREAUDIO_PUBLIC_AGGREGATE_DEVICE 0
+#endif
+
+#if JUCE_COREAUDIO_LOGGING_ENABLED || JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES
+ template <typename... Args>
+ void logCoreAudioMessage (Args&&... args)
+ {
+     String message;
+     (message += ... += String { std::forward<Args> (args) });
+
+     Logger::writeToLog ("CoreAudio: " + message);
+ }
+#endif
+
+#if JUCE_COREAUDIO_LOGGING_ENABLED
+ #define JUCE_COREAUDIO_LOG(...) logCoreAudioMessage (__VA_ARGS__)
+#else
+ #define JUCE_COREAUDIO_LOG(...)
+#endif
+
+#if JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES
+ #define JUCE_COREAUDIO_LOG_PROPERTY(...) logCoreAudioMessage (__VA_ARGS__)
+#else
+ #define JUCE_COREAUDIO_LOG_PROPERTY(...)
+#endif
+
+//==============================================================================
 class ScopedCFDictionary;
 
 class ScopedCFArray
@@ -91,25 +130,6 @@ void ScopedCFArray::appendDictionary (const ScopedCFDictionary& dictionary)
 }
 
 //==============================================================================
-#ifndef JUCE_COREAUDIO_LOGGING_ENABLED
- #define JUCE_COREAUDIO_LOGGING_ENABLED 0
-#endif
-
-#if JUCE_COREAUDIO_LOGGING_ENABLED
- template <typename... Args>
- void logCoreAudioMessage (Args&&... args)
- {
-     String message;
-     (message += ... += String { std::forward<Args> (args) });
-
-     Logger::writeToLog ("CoreAudio: " + message);
- }
-
- #define JUCE_COREAUDIO_LOG(...) logCoreAudioMessage (__VA_ARGS__)
-#else
- #define JUCE_COREAUDIO_LOG(...)
-#endif
-
 template <typename IntType>
 static String getFourCharStringOrHex (IntType value)
 {
@@ -152,6 +172,7 @@ static bool checkStatus (OSStatus status, OnError&& onError = {})
     return false;
 }
 
+//==============================================================================
 class OSStatusHandler
 {
 public:
@@ -172,6 +193,7 @@ protected:
     virtual void onError (const String&) const {}
 };
 
+//==============================================================================
 template <typename Fn>
 static bool tryMultiple (Fn predicate, int maxNumTries)
 {
@@ -477,7 +499,7 @@ public:
         jassert (isValid());
         JUCE_COREAUDIO_LOG ("Instantiated AudioObject: ", objectId);
 
-       #if JUCE_COREAUDIO_LOGGING_ENABLED
+       #if JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES
         AudioObjectShow (objectId);
        #endif
     }
@@ -532,26 +554,26 @@ public:
     template <typename PropertyType>
     bool setProperty (PropertyAddress address, const PropertyType& newValue)
     {
-        JUCE_COREAUDIO_LOG ("Setting property...");
-        JUCE_COREAUDIO_LOG ("  Object:   ", getId());
-        JUCE_COREAUDIO_LOG ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
-        JUCE_COREAUDIO_LOG ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
-        JUCE_COREAUDIO_LOG ("  Element:  ", getFourCharStringOrHex (address.get()->mElement));
+        JUCE_COREAUDIO_LOG_PROPERTY ("Setting property...");
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Object:   ", getId());
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Element:  ", getFourCharStringOrHex (address.get()->mElement));
 
         if (! isPropertySettable (address))
         {
-            JUCE_COREAUDIO_LOG ("  Property not settable!");
+            JUCE_COREAUDIO_LOG_PROPERTY ("  Property not settable!");
             return false;
         }
 
-        JUCE_COREAUDIO_LOG ("  Value: ", propertyValueToString (newValue));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Value: ", propertyValueToString (newValue));
 
         return setPropertyData (address, DataType { newValue });
     }
 
-    std::shared_ptr<PropertyListener> createPropertyListener (PropertySelector selector, PropertyListener::Callback callback)
+    std::unique_ptr<PropertyListener> createPropertyListener (PropertySelector selector, PropertyListener::Callback callback)
     {
-        return std::make_shared<PropertyListener> (getId(), selector, PropertyScope::wildcard, std::move (callback));
+        return std::make_unique<PropertyListener> (getId(), selector, PropertyScope::wildcard, std::move (callback));
     }
 
     bool operator< (const AudioObject& other) const
@@ -600,7 +622,7 @@ private:
         if (checkStatus (AudioObjectGetPropertyDataSize (getId(), address.get(), arg.size, arg.data, &size)))
             return (size_t) size;
 
-        JUCE_COREAUDIO_LOG (" Failed to get property size!");
+        JUCE_COREAUDIO_LOG_PROPERTY (" Failed to get property size!");
         return {};
     }
 
@@ -614,11 +636,11 @@ private:
 
         if (size == 0)
         {
-            JUCE_COREAUDIO_LOG ("  Property has a size of 0!");
+            JUCE_COREAUDIO_LOG_PROPERTY ("  Property has a size of 0!");
             return {};
         }
 
-        JUCE_COREAUDIO_LOG ("  Property size: ", size, " bytes");
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Property size: ", size, " bytes");
 
         const auto result = checkStatus (AudioObjectGetPropertyData (getId(),
                                                                      address.get(),
@@ -629,11 +651,11 @@ private:
 
         if (result == false)
         {
-            JUCE_COREAUDIO_LOG ("  Failed to get property!");
+            JUCE_COREAUDIO_LOG_PROPERTY ("  Failed to get property!");
             return false;
         }
 
-        JUCE_COREAUDIO_LOG ("  ", size, " bytes retrieved");
+        JUCE_COREAUDIO_LOG_PROPERTY ("  ", size, " bytes retrieved");
 
         if (size == 0)
             return {};
@@ -671,16 +693,16 @@ private:
     template <typename PropertyType>
     std::vector<PropertyType> getPropertyArray (PropertyAddress address, DataType arg) const
     {
-        JUCE_COREAUDIO_LOG ("Getting property array...");
-        JUCE_COREAUDIO_LOG ("  Object:   ", getId());
-        JUCE_COREAUDIO_LOG ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
-        JUCE_COREAUDIO_LOG ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
+        JUCE_COREAUDIO_LOG_PROPERTY ("Getting property array...");
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Object:   ", getId());
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
 
         const auto size = getPropertySize (address, arg);
 
         std::vector<PropertyType> values (size / sizeof (PropertyType));
 
-        JUCE_COREAUDIO_LOG ("  NumElements: ", values.size());
+        JUCE_COREAUDIO_LOG_PROPERTY ("  NumElements: ", values.size());
 
         if (values.empty())
             return {};
@@ -688,9 +710,9 @@ private:
         if (! copyPropertyData (address, Span { values }, arg))
             return {};
 
-       #if JUCE_COREAUDIO_LOGGING_ENABLED
+       #if JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES
         for (const auto& [index, value] : enumerate (values))
-            JUCE_COREAUDIO_LOG ("  Value ", index, ": ", propertyValueToString (value));
+            JUCE_COREAUDIO_LOG_PROPERTY ("  Value ", index, ": ", propertyValueToString (value));
        #endif
 
         return values;
@@ -699,11 +721,11 @@ private:
     template <typename PropertyType>
     std::optional<PropertyType> getProperty (PropertyAddress address, DataType arg) const
     {
-        JUCE_COREAUDIO_LOG ("Getting property...");
-        JUCE_COREAUDIO_LOG ("  Object:   ", getId());
-        JUCE_COREAUDIO_LOG ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
-        JUCE_COREAUDIO_LOG ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
-        JUCE_COREAUDIO_LOG ("  Element:  ", getFourCharStringOrHex (address.get()->mElement));
+        JUCE_COREAUDIO_LOG_PROPERTY ("Getting property...");
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Object:   ", getId());
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Element:  ", getFourCharStringOrHex (address.get()->mElement));
 
         const auto size = getPropertySize (address, arg);
 
@@ -715,18 +737,18 @@ private:
         if (! copyPropertyData (address, Span { &value, 1 }, arg))
             return {};
 
-        JUCE_COREAUDIO_LOG ("  Value: ", propertyValueToString (value));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Value: ", propertyValueToString (value));
         return value;
     }
 
     template <typename PropertyType>
     TypedMemoryBlock<PropertyType> getVariableSizeProperty (PropertyAddress address, DataType arg) const
     {
-        JUCE_COREAUDIO_LOG ("Getting property...");
-        JUCE_COREAUDIO_LOG ("  Object:   ", getId());
-        JUCE_COREAUDIO_LOG ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
-        JUCE_COREAUDIO_LOG ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
-        JUCE_COREAUDIO_LOG ("  Element:  ", getFourCharStringOrHex (address.get()->mElement));
+        JUCE_COREAUDIO_LOG_PROPERTY ("Getting property...");
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Object:   ", getId());
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Selector: ", getFourCharStringOrHex (address.get()->mSelector));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Scope:    ", getFourCharStringOrHex (address.get()->mScope));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Element:  ", getFourCharStringOrHex (address.get()->mElement));
 
         MemoryBlock block (getPropertySize (address, arg));
 
@@ -738,7 +760,7 @@ private:
 
         TypedMemoryBlock<PropertyType> value { std::move (block) };
 
-        JUCE_COREAUDIO_LOG ("  Value: ", propertyValueToString (*value.get()));
+        JUCE_COREAUDIO_LOG_PROPERTY ("  Value: ", propertyValueToString (*value.get()));
         return value;
     }
 
@@ -1000,7 +1022,7 @@ public:
             JUCE_COREAUDIO_LOG ("Failed to destroy aggregate device: ", getId());
     }
 
-    String getClockingDeviceUid() const
+    String getClockDeviceUid() const
     {
         const auto subDeviceSelector =
            #if JUCE_MAC_API_VERSION_CAN_BE_BUILT (12, 0)
@@ -1010,8 +1032,8 @@ public:
            #endif
 
         for (auto selector : { kAudioAggregateDevicePropertyClockDevice, subDeviceSelector })
-            if (auto uid = getPropertyOrDefault<CFStringProperty> (selector); CFStringGetLength (uid.get()) > 0)
-                return String::fromCFString (uid.get());
+            if (auto uid = String::fromCFString (getPropertyOrDefault<CFStringProperty> (selector).get()); uid.isNotEmpty())
+                return uid;
 
         if (auto devices = getSubDevices(); ! devices.empty())
             return devices[0].getUid();
@@ -1072,6 +1094,8 @@ private:
     }
 
     bool created{};
+
+    JUCE_DECLARE_NON_COPYABLE (AggregateAudioDevice)
 };
 
 //==============================================================================
@@ -1164,12 +1188,12 @@ public:
 
     void rebuild (const std::array<AudioDevice, 2>& ioDevices)
     {
-        clockingDevice = getClockingDevice (ioDevices[toUnderlyingType (PlaybackDirection::output)]);
+        clockDevice = getClockDevice (ioDevices[toUnderlyingType (PlaybackDirection::output)]);
 
-        if (! clockingDevice.isValid())
-            clockingDevice = getClockingDevice (ioDevices[toUnderlyingType (PlaybackDirection::input)]);
+        if (! clockDevice.isValid())
+            clockDevice = getClockDevice (ioDevices[toUnderlyingType (PlaybackDirection::input)]);
 
-        jassert (clockingDevice.isValid());
+        jassert (clockDevice.isValid());
 
         devices = {};
         channelMap = {};
@@ -1266,7 +1290,7 @@ private:
 
     ScopedCFDictionary toDictionary() const
     {
-        const auto clockingDeviceUid = clockingDevice.getUid();
+        const auto clockDeviceUid = clockDevice.getUid();
 
         ScopedCFArray subDevices;
 
@@ -1276,7 +1300,7 @@ private:
 
             ScopedCFDictionary subDevice;
             subDevice.setString (kAudioSubDeviceUIDKey, uid);
-            subDevice.setInt (kAudioSubDeviceDriftCompensationKey, uid != clockingDeviceUid);
+            subDevice.setInt (kAudioSubDeviceDriftCompensationKey, uid != clockDeviceUid);
             subDevice.setInt (kAudioSubDeviceDriftCompensationQualityKey,
                              #if JUCE_MAC_API_VERSION_CAN_BE_BUILT (14, 0)
                               kAudioAggregateDriftCompensationHighQuality);
@@ -1298,15 +1322,15 @@ private:
         ScopedCFDictionary description;
         description.setString (kAudioAggregateDeviceNameKey, name);
         description.setString (kAudioAggregateDeviceUIDKey, Uuid{}.toString());
-        description.setString (kAudioAggregateDeviceClockDeviceKey, clockingDeviceUid);
-        description.setString (subDeviceKey, clockingDeviceUid);
-        description.setInt (kAudioAggregateDeviceIsPrivateKey, ! JUCE_COREAUDIO_LOGGING_ENABLED);
+        description.setString (kAudioAggregateDeviceClockDeviceKey, clockDeviceUid);
+        description.setString (subDeviceKey, clockDeviceUid);
+        description.setInt (kAudioAggregateDeviceIsPrivateKey, ! JUCE_INTERNAL_COREAUDIO_PUBLIC_AGGREGATE_DEVICE);
         description.setArray (kAudioAggregateDeviceSubDeviceListKey, subDevices);
 
         return description;
     }
 
-    static AudioDevice getClockingDevice (AudioDevice device)
+    static AudioDevice getClockDevice (AudioDevice device)
     {
         if (! device.isValid())
             return {};
@@ -1316,7 +1340,7 @@ private:
 
         const AggregateAudioDevice aggregate { device.getId() };
 
-        if (const auto uid = aggregate.getClockingDeviceUid(); uid.isNotEmpty())
+        if (const auto uid = aggregate.getClockDeviceUid(); uid.isNotEmpty())
             return SystemObject{}.translateUidToDevice (uid);
 
         jassertfalse;
@@ -1324,7 +1348,7 @@ private:
     }
 
     String name;
-    AudioDevice clockingDevice;
+    AudioDevice clockDevice;
     UniqueArray<AudioDevice> devices;
     std::array<ChannelMap, 2> channelMap;
 };
@@ -1353,32 +1377,72 @@ public:
     bool start()
     {
         numOverloads = 0;
-        return created
+
+        const auto started = created
             && device.isAlive()
             && tryMultiple ([&] { return checkStatus (AudioDeviceStart (device.getId(), processorId)); }, 3);
+
+        const SpinLock::ScopedLockType lock { runningLock };
+        running = started;
+
+        return started;
     }
 
     void stop()
     {
-        if (created
-            && device.isAlive()
-            && tryMultiple ([&] { return checkStatus (AudioDeviceStop (device.getId(), processorId)); }, 3))
         {
+            const SpinLock::ScopedLockType lock { runningLock };
             running = false;
         }
+
+        const auto stopAudioDevice = [&]
+        {
+            return checkStatus (AudioDeviceStop (device.getId(), processorId));
+        };
+
+        if (created && device.isAlive())
+            tryMultiple (stopAudioDevice, 3);
     }
 
     virtual ~AudioDeviceProcessor()
     {
-        if (created && device.isAlive())
-            checkStatus (AudioDeviceDestroyIOProcID (device.getId(), processorId));
+        {
+            const SpinLock::ScopedLockType lock { runningLock };
+            running = false;
+        }
+
+        const auto destroyIOProcID = [&]
+        {
+            return checkStatus (AudioDeviceDestroyIOProcID (device.getId(), processorId));
+        };
+
+        if (created && ! tryMultiple (destroyIOProcID, 3) && device.isAlive())
+        {
+            // Bad things might happen! CoreAudio has failed to destroy our
+            // IO processor, if the callback is fired after this point there
+            // will likely be a crash! If you encounter this assertion
+            // please let the JUCE team know! Include plenty of context to help
+            // us understand under what conditions this occurs.
+            jassertfalse;
+        }
     }
 
-    bool isRunning() const { return running; }
-
-    int getNumOverloads() const { return isRunning() ? numOverloads.load() : -1; }
+    int getNumOverloads() const { return running ? numOverloads.load() : -1; }
 
 private:
+    static int getNumSamples (const AudioBufferList* buffers)
+    {
+        for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i)
+        {
+            const auto& buffer = buffers->mBuffers[i];
+
+            if (buffer.mNumberChannels > 0)
+                return (int) (buffer.mDataByteSize / buffer.mNumberChannels / sizeof (float));
+        }
+
+        return 0;
+    }
+
     virtual void onError (const String& message) const
     {
         listener->audioDeviceProcessorError (message);
@@ -1387,8 +1451,9 @@ private:
     AudioDevice device{};
     Listener* listener{};
     std::atomic<int> numOverloads{};
-    std::shared_ptr<PropertyListener> onOverload = device.createPropertyListener (kAudioDeviceProcessorOverload, [&] { ++numOverloads; });
+    std::unique_ptr<PropertyListener> onOverload = device.createPropertyListener (kAudioDeviceProcessorOverload, [&] { ++numOverloads; });
     std::atomic<bool> running{};
+    SpinLock runningLock;
     AudioDeviceIOProcID processorId{};
     AudioDeviceIOBlock callback = ^(const AudioTimeStamp* inNow,
                                     const AudioBufferList* inInputData,
@@ -1396,13 +1461,24 @@ private:
                                     AudioBufferList* outOutputData,
                                     const AudioTimeStamp* inOutputTime)
     {
-        const auto numSamples = (int) std::invoke ([&]
+        for (UInt32 i = 0; i < outOutputData->mNumberBuffers; ++i)
         {
-            const auto& buffer = inInputData->mNumberBuffers > 0 ? inInputData->mBuffers[0]
-                                                                 : outOutputData->mBuffers[0];
+            if (auto& buffer = outOutputData->mBuffers[i]; buffer.mData != nullptr)
+                zeromem (buffer.mData, buffer.mDataByteSize);
+        }
 
-            return (size_t) buffer.mDataByteSize / (size_t) buffer.mNumberChannels / sizeof (float);
-        });
+        const auto numSamples = std::max (getNumSamples (inInputData),
+                                          getNumSamples (outOutputData));
+
+        // There may be no channels, for example while the device is being
+        // reconfigured.
+        if (numSamples == 0)
+            return;
+
+        const SpinLock::ScopedTryLockType lock { runningLock };
+
+        if (! lock.isLocked() || ! running)
+            return;
 
         listener->audioDeviceProcessorCallback (numSamples,
                                                 inNow,
@@ -1413,10 +1489,9 @@ private:
     };
 
     std::atomic<bool> created = checkStatus (AudioDeviceCreateIOProcIDWithBlock (&processorId, device.getId(), nullptr, callback));
-    std::shared_ptr<PropertyListener> onDeviceDied = device.createPropertyListener (kAudioDevicePropertyDeviceIsAlive, [&]
+    std::unique_ptr<PropertyListener> onDeviceDied = device.createPropertyListener (kAudioDevicePropertyDeviceIsAlive, [&]
     {
-        if (! device.isAlive())
-            running = false;
+        running = false;
     });
 };
 
@@ -1453,8 +1528,6 @@ public:
                 std::array<ChannelMap, 2> newChannelMap,
                 AudioIODeviceCallback* newCallback)
     {
-        const SpinLock::ScopedLockType lock { mutex };
-
         if (playing)
             stopInternal();
 
@@ -1465,6 +1538,7 @@ public:
 
         setup = newSetup;
         activeChannelMap = {};
+        suspendedUntil = std::numeric_limits<UInt64>::max();
         detectedSetupChange = false;
 
         for (const auto direction : getAllPlaybackDirections())
@@ -1489,7 +1563,17 @@ public:
         callback->audioDeviceAboutToStart (juceDevice);
         playing = true;
 
-        if (! processor.start())
+        if (processor.start())
+        {
+            // We suspend the callbacks for 500ms to prevent bursts of noise
+            // that can be caused due to a mismatch between the reported
+            // settings of a device and the actual settings. For example
+            // following a change in sample rate. There is no deterministic way
+            // to make sure these are synchronised. Starting the device can take
+            // longer than this, so only start counting once it has started.
+            suspendedUntil = mach_absolute_time() + timeConversions.nanosToHostTime (500'000'000);
+        }
+        else
         {
             callback->audioDeviceError ("Failed to start device");
             stopInternal();
@@ -1498,17 +1582,11 @@ public:
 
     void stop()
     {
-        const SpinLock::ScopedLockType lock { mutex };
-
         if (playing)
             stopInternal();
     }
 
-    AudioIODeviceCallback* getCallback() const
-    {
-        const SpinLock::ScopedLockType lock { mutex };
-        return callback;
-    }
+    AudioIODeviceCallback* getCallback() const { return callback; }
 
     bool isPlaying() const { return playing; }
 
@@ -1521,6 +1599,8 @@ public:
     }
 
     int getNumOverloads() const { return processor.getNumOverloads(); }
+
+    void deviceSetupChanged() { detectedSetupChange = true; }
 
 private:
     void stopInternal()
@@ -1571,26 +1651,36 @@ private:
     }
 
     void audioDeviceProcessorCallback (int numSamples,
-                                       const AudioTimeStamp*,
+                                       const AudioTimeStamp* inNow,
                                        const AudioBufferList* inInputData,
                                        const AudioTimeStamp* inInputTime,
                                        AudioBufferList* outOutputData,
                                        const AudioTimeStamp* inOutputTime) override
     {
-        const SpinLock::ScopedTryLockType lock { mutex };
-
-        if (! lock.isLocked() || detectedSetupChange)
+        if (detectedSetupChange)
             return;
 
-        using Direction = PlaybackDirection;
-
+        // There is no reliable callback to detect when the buffer size actually
+        // changes, so we trigger it from here instead.
         if (numSamples != setup.bufferSize)
         {
             JUCE_COREAUDIO_LOG ("Detected buffer size change from ", setup.bufferSize, " samples -> ", numSamples, " samples");
             listener->deviceSetupChanged();
-            detectedSetupChange = true;
             return;
         }
+
+        using Direction = PlaybackDirection;
+
+        const auto isHostTimeValid = [] (const auto* timeStamp)
+        {
+            return timeStamp != nullptr
+                && (timeStamp->mFlags & kAudioTimeStampHostTimeValid) != 0;
+        };
+
+        const auto now = isHostTimeValid (inNow) ? inNow->mHostTime : mach_absolute_time();
+
+        if (now < suspendedUntil)
+            return;
 
         auto inputSamples = buffers[Direction::input].getArrayOfWritePointers();
 
@@ -1606,10 +1696,10 @@ private:
 
         AudioIODeviceCallbackContext context;
 
-        auto* timeStamp = buffers[Direction::output].getNumChannels() > 0 ? inOutputTime
-                                                                          : inInputTime;
+        const auto* timeStamp = buffers[Direction::output].getNumChannels() > 0 ? inOutputTime
+                                                                                : inInputTime;
 
-        if (timeStamp != nullptr)
+        if (isHostTimeValid (timeStamp))
         {
             hostTimeNs = timeConversions.hostTimeToNanos (timeStamp->mHostTime);
             context.hostTimeNs = &hostTimeNs;
@@ -1638,13 +1728,15 @@ private:
     std::array<ChannelMap, 2> activeChannelMap;
     DeviceSetupChangedListener* listener;
     AudioIODeviceCallback* callback{};
-    AudioDeviceProcessor processor { coreAudioDevice, this };
     std::map<PlaybackDirection, AudioBuffer<float>> buffers;
     std::atomic<bool> playing{};
+    std::atomic<UInt64> suspendedUntil{};
     std::atomic<bool> detectedSetupChange{};
     CoreAudioTimeConversions timeConversions;
-    mutable SpinLock mutex;
     mutable std::mutex errorMutex;
+
+    // This must be the last member as it may call back into this object.
+    AudioDeviceProcessor processor { coreAudioDevice, this };
 };
 
 //==============================================================================
@@ -1848,20 +1940,22 @@ private:
     }
 
     std::optional<Array<int>> bufferSizesToTry;
-    ConfigurationStage stage;
+    ConfigurationStage stage { ConfigurationStage::request };
     AudioIODevice* juceDevice;
     AudioDevice coreAudioDevice;
     DeviceSetupChangedListener* listener;
     DeviceSetup requestedSetup;
     DeviceSetup currentSetup;
     std::mutex mutex;
-    std::shared_ptr<PropertyListener> onSampleRateChanged = coreAudioDevice.createPropertyListener (kAudioDevicePropertyNominalSampleRate, [&]
+    std::unique_ptr<PropertyListener> onSampleRateChanged = coreAudioDevice.createPropertyListener (kAudioDevicePropertyNominalSampleRate, [&]
     {
         const std::scoped_lock lock { mutex };
 
         const auto newSampleRate = coreAudioDevice.getSampleRate();
 
-        if (approximatelyEqual (currentSetup.sampleRate, newSampleRate))
+        // A device reports a rate of 0 while it's being removed, or once it has
+        // lost its clock source. That isn't a rate to configure.
+        if (newSampleRate <= 0.0 || approximatelyEqual (currentSetup.sampleRate, newSampleRate))
             return;
 
         JUCE_COREAUDIO_LOG ("Detected sample rate change from " + String { currentSetup.sampleRate } + "Hz -> " + String { newSampleRate } + "Hz");
@@ -1886,25 +1980,37 @@ private:
                                     private AsyncUpdater
     {
     public:
-        struct Listener
-        {
-            virtual ~Listener() = default;
-            virtual void audioDevicePropertyChanged() = 0;
-        };
-
         CoreAudioIODevice (const String& devName,
-                           std::array<AudioDevice, 2> ioDevicesIn,
-                           Listener* listener)
+                           std::array<AudioDevice, 2> ioDevicesIn)
             : AudioIODevice (devName, "CoreAudio"),
-              ioDevices (ioDevicesIn),
-              onAnyDevicePropertyChanged (aggregateDevice.createPropertyListener (kAudioDevicePropertyDeviceHasChanged, [&, listener]
-              {
-                  JUCE_COREAUDIO_LOG ("Device property change detected");
-                  listener->audioDevicePropertyChanged();
-              }))
+              ioDevices (std::move (ioDevicesIn))
         {
             if (getAvailableSampleRates().isEmpty())
                 lastError = TRANS ("No matching sample rates");
+
+            for (auto& device : ioDevices)
+            {
+                if (! device.isValid())
+                    continue;
+
+                onSubDeviceDied.push_back (device.createPropertyListener (kAudioDevicePropertyDeviceIsAlive, [&]
+                {
+                    JUCE_COREAUDIO_LOG ("IO device removed");
+                    ioDeviceRemovalPending = true;
+                    triggerAsyncUpdate();
+                }));
+            }
+        }
+
+        ~CoreAudioIODevice() override
+        {
+            cancelPendingUpdate();
+            close();
+        }
+
+        AudioDevice getAggregateDevice() const
+        {
+            return aggregateDevice;
         }
 
         AudioDevice getCoreAudioDevice (PlaybackDirection direction) const
@@ -2003,6 +2109,8 @@ private:
 
             const std::scoped_lock lock { mutex };
 
+            playbackHandler.stop();
+
             JUCE_COREAUDIO_LOG ("Opening device...");
 
             const ScopeGuard scope { [&] { JUCE_COREAUDIO_LOG (isOpen() ? "Device opened" : ("Failed to open device: " + lastError)); }};
@@ -2074,7 +2182,7 @@ private:
         {
             const std::scoped_lock lock { mutex };
 
-            JUCE_COREAUDIO_LOG ("Stoping device...");
+            JUCE_COREAUDIO_LOG ("Stopping device...");
 
             playbackHandler.stop();
 
@@ -2221,12 +2329,6 @@ private:
             return names;
         }
 
-        int getNumChannels (PlaybackDirection direction)
-        {
-            const auto device = ioDevices[toUnderlyingType (direction)];
-            return device.isValid() ? device.getNumChannels (direction) : 0;
-        }
-
         void onError (const String& message) const final
         {
             playbackHandler.onError (message);
@@ -2238,6 +2340,13 @@ private:
 
             const std::scoped_lock lock { mutex };
 
+            if (ioDeviceRemovalPending.exchange (false))
+            {
+                playbackHandler.stop();
+                opened = false;
+                return;
+            }
+
             if (! isOpen())
                 return;
 
@@ -2247,37 +2356,55 @@ private:
             if (wasPlaying)
                 playbackHandler.stop();
 
-            if (deviceConfigurator.reconfigure() == DeviceConfigurator::Error::none
-                && wasPlaying
-                && callback != nullptr)
+            switch (deviceConfigurator.reconfigure())
             {
-                description.rebuild (ioDevices);
-                playbackHandler.start (this, deviceConfigurator.getCurrentSetup(), description.getChannelMap(), callback);
+                case DeviceConfigurator::Error::none:
+                    if (! wasPlaying || callback == nullptr)
+                        return;
+
+                    description.rebuild (ioDevices);
+                    playbackHandler.start (this, deviceConfigurator.getCurrentSetup(), description.getChannelMap(), callback);
+                    break;
+
+                case DeviceConfigurator::Error::failedToSetBufferSize:
+                    if (callback != nullptr)
+                        callback->audioDeviceError ("Failed to set buffer size");
+                    break;
+
+                case DeviceConfigurator::Error::failedToSetSampleRate:
+                    if (callback != nullptr)
+                        callback->audioDeviceError ("Failed to set sample rate");
+                    break;
             }
         }
 
         void deviceSetupChanged() final
         {
             JUCE_COREAUDIO_LOG ("Device setup changed");
+            playbackHandler.deviceSetupChanged();
             triggerAsyncUpdate();
         }
 
         //==============================================================================
+        std::mutex mutex;
         std::array<AudioDevice, 2> ioDevices;
         AggregateDeviceDescription description { aggregateDevicePrefix + String ((int) getpid()), ioDevices };
         AggregateAudioDevice aggregateDevice { description.createAggregateAudioDevice() };
         String lastError;
-        std::shared_ptr<PropertyListener> onAnyDevicePropertyChanged;
-        DeviceConfigurator deviceConfigurator { this, aggregateDevice, this };
-        DeviceSetup currentSetup { deviceConfigurator.getCurrentSetup() };
-        PlaybackHandler playbackHandler { aggregateDevice, this };
         std::atomic<bool> opened{};
-        std::mutex mutex;
+        std::atomic<bool> ioDeviceRemovalPending{};
+        PlaybackHandler playbackHandler { aggregateDevice, this };
+
+        // The configurator must be declared after the playback handler, as it
+        // may call back into this object, which then uses the playback handler.
+        DeviceConfigurator deviceConfigurator { this, aggregateDevice, this };
+
+        // This must be the last member as it may call back into this object.
+        std::vector<std::unique_ptr<PropertyListener>> onSubDeviceDied;
     };
 
 public:
     class CoreAudioIODeviceType final : public AudioIODeviceType,
-                                        public CoreAudioIODevice::Listener,
                                         private AsyncUpdater
     {
     public:
@@ -2325,6 +2452,14 @@ public:
             devices = {};
             deviceNames = {};
             deviceListeners.clear();
+
+            // Destroying an aggregate device changes the device list, which
+            // triggers a rescan, so this is where listeners for aggregate
+            // devices that no longer exist are removed.
+            devicePropertyChangedListeners.erase (std::remove_if (devicePropertyChangedListeners.begin(),
+                                                                  devicePropertyChangedListeners.end(),
+                                                                  [] (const auto& entry) { return ! entry.device.isAlive(); }),
+                                                  devicePropertyChangedListeners.end());
 
             for (auto audioDevice : SystemObject{}.getAudioDevices())
             {
@@ -2403,13 +2538,17 @@ public:
             const auto deviceName = outputDeviceName.isEmpty() ? inputDeviceName
                                                                : outputDeviceName;
 
-            return std::make_unique<CoreAudioIODevice> (deviceName, std::array { inputDevice, outputDevice }, this)
-                .release();
-        }
+            auto device = std::make_unique<CoreAudioIODevice> (deviceName, std::array { inputDevice, outputDevice });
+            auto aggregateDevice = device->getAggregateDevice();
+            auto listener = aggregateDevice.createPropertyListener (kAudioDevicePropertyDeviceHasChanged, [this]
+            {
+                JUCE_COREAUDIO_LOG ("Device property change detected");
+                triggerAsyncUpdate();
+            });
 
-        void audioDevicePropertyChanged() final
-        {
-            triggerAsyncUpdate();
+            devicePropertyChangedListeners.push_back ({ aggregateDevice, std::move (listener) });
+
+            return device.release();
         }
 
     private:
@@ -2432,20 +2571,30 @@ public:
             return -1;
         }
 
+        struct AggregateDeviceListener
+        {
+            AudioDevice device;
+            std::unique_ptr<PropertyListener> listener;
+        };
+
         bool hasScanned = false;
         std::atomic<bool> needsRescan = false;
         std::array<StringArray, 2> deviceNames;
         std::array<Array<AudioDevice>, 2> devices;
-        std::vector<std::shared_ptr<PropertyListener>> deviceListeners;
-        std::shared_ptr<PropertyListener> onDeviceListChanged = SystemObject{}.createPropertyListener (kAudioHardwarePropertyDevices, [&]
+        std::vector<std::unique_ptr<PropertyListener>> deviceListeners;
+        std::unique_ptr<PropertyListener> onDeviceListChanged = SystemObject{}.createPropertyListener (kAudioHardwarePropertyDevices, [&]
         {
             JUCE_COREAUDIO_LOG ("System device list change detected");
             needsRescan = true;
             triggerAsyncUpdate();
         });
+        std::vector<AggregateDeviceListener> devicePropertyChangedListeners;
     };
 };
 
-#undef JUCE_COREAUDIOLOG
+#undef JUCE_COREAUDIO_LOG
+#undef JUCE_COREAUDIO_LOG_PROPERTY
+#undef JUCE_INTERNAL_COREAUDIO_LOG_PROPERTIES
+#undef JUCE_INTERNAL_COREAUDIO_PUBLIC_AGGREGATE_DEVICE
 
 } // namespace juce
