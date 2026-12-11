@@ -226,198 +226,69 @@ public:
     template <typename CharPointerType>
     static double readDoubleValue (CharPointerType& text) noexcept
     {
-        constexpr auto inf = std::numeric_limits<double>::infinity();
+        const auto start = text.findEndOfWhitespace();
 
-        bool isNegative = false;
-
-        constexpr const int maxSignificantDigits = 17 + 1; // An additional digit for rounding
-        constexpr const int bufferSize = maxSignificantDigits + 7 + 1; // -.E-XXX and a trailing null-terminator
-        char buffer[(size_t) bufferSize] = {};
-        char* writePtr = &(buffer[0]);
-
-        const auto endOfWhitspace = text.findEndOfWhitespace();
-        text = endOfWhitspace;
-
-        auto c = *text;
-
-        switch (c)
+        if constexpr (std::is_same_v<typename CharPointerType::CharType, char>)
         {
-            case '-':
-                isNegative = true;
-                *writePtr++ = '-';
-                JUCE_FALLTHROUGH
-            case '+':
-                c = *++text;
-                break;
-            default:
-                break;
+            const char* end = nullptr;
+            const auto result = readDoubleValue (start.getAddress(), end);
+            text = CharPointerType (end);
+            return result;
         }
-
-        switch (c)
+        else
         {
-            case 'n':
-            case 'N':
-            {
-                if ((text[1] == 'a' || text[1] == 'A') && (text[2] == 'n' || text[2] == 'N'))
-                {
-                    text += 3;
-                    return std::numeric_limits<double>::quiet_NaN();
-                }
+            // Copy the characters that could be part of a number into a buffer,
+            // then advance by however many of them were read. They're all
+            // ASCII, so each is a single code unit that can be read directly.
+            const auto* const source = start.getAddress();
 
-                text = endOfWhitspace;
+            const auto isNumberChar = [] (juce_wchar c)
+            {
+                // Setting bit 5 converts an ASCII letter to lowercase, and the only other
+                // character it maps to a given letter is that letter's uppercase form
+                const auto lower = c | 0x20;
+
+                return (c >= '0' && c <= '9')   // Digits
+                    || c == '+'                 // Sign of the number or its exponent
+                    || c == '-'                 // Sign of the number or its exponent
+                    || c == '.'                 // Decimal point
+                    || lower == 'e'             // Exponent
+                    || lower == 'n'             // The n in nan or inf
+                    || lower == 'a'             // The a in nan
+                    || lower == 'i'             // The i in inf
+                    || lower == 'f';            // The f in inf
+            };
+
+            size_t length = 0;
+
+            while (isNumberChar ((juce_wchar) source[length]))
+                ++length;
+
+            const auto copyAndRead = [&] (char* buffer)
+            {
+                for (size_t i = 0; i < length; ++i)
+                    buffer[i] = (char) source[i];
+
+                buffer[length] = 0;
+
+                const char* end = nullptr;
+                const auto result = readDoubleValue (buffer, end);
+                text = CharPointerType (source + (end - buffer));
+                return result;
+            };
+
+            if (length == 0)
+            {
+                text = start;
                 return 0.0;
             }
 
-            case 'i':
-            case 'I':
-            {
-                if ((text[1] == 'n' || text[1] == 'N') && (text[2] == 'f' || text[2] == 'F'))
-                {
-                    text += 3;
-                    return isNegative ? -inf : inf;
-                }
+            if (char stackBuffer[64]; length < std::size (stackBuffer))
+                return copyAndRead (stackBuffer);
 
-                text = endOfWhitspace;
-                return 0.0;
-            }
-
-            default:
-                break;
+            std::vector<char> heapBuffer (length + 1);
+            return copyAndRead (heapBuffer.data());
         }
-
-        int numSigFigs = 0, extraExponent = 0;
-        bool decimalPointFound = false, leadingZeros = false;
-
-        for (;;)
-        {
-            if (text.isDigit())
-            {
-                auto digit = (int) text.getAndAdvance() - '0';
-
-                if (decimalPointFound)
-                {
-                    if (numSigFigs >= maxSignificantDigits)
-                        continue;
-                }
-                else
-                {
-                    if (numSigFigs >= maxSignificantDigits)
-                    {
-                        ++extraExponent;
-                        continue;
-                    }
-
-                    if (numSigFigs == 0 && digit == 0)
-                    {
-                        leadingZeros = true;
-                        continue;
-                    }
-                }
-
-                *writePtr++ = (char) ('0' + (char) digit);
-                numSigFigs++;
-            }
-            else if ((! decimalPointFound) && *text == '.')
-            {
-                ++text;
-                *writePtr++ = '.';
-                decimalPointFound = true;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        if ((! leadingZeros) && (numSigFigs == 0))
-        {
-            text = endOfWhitspace;
-            return 0.0;
-        }
-
-        auto writeExponentDigits = [] (int exponent, char* destination)
-        {
-            auto exponentDivisor = 100;
-
-            while (exponentDivisor > 1)
-            {
-                auto digit = exponent / exponentDivisor;
-                *destination++ = (char) ('0' + (char) digit);
-                exponent -= digit * exponentDivisor;
-                exponentDivisor /= 10;
-            }
-
-            *destination++ = (char) ('0' + (char) exponent);
-        };
-
-        c = *text;
-
-        if (c == 'e' || c == 'E')
-        {
-            const auto startOfExponent = text;
-            *writePtr++ = 'e';
-            bool parsedExponentIsPositive = true;
-
-            switch (*++text)
-            {
-                case '-':
-                    parsedExponentIsPositive = false;
-                    JUCE_FALLTHROUGH
-                case '+':
-                    ++text;
-                    break;
-                default:
-                    break;
-            }
-
-            int exponent = 0;
-            const auto startOfExponentDigits = text;
-
-            while (text.isDigit())
-            {
-                auto digit = (int) text.getAndAdvance() - '0';
-
-                if (digit != 0 || exponent != 0)
-                    exponent = (exponent * 10) + digit;
-            }
-
-            if (text == startOfExponentDigits)
-                text = startOfExponent;
-
-            exponent = extraExponent + (parsedExponentIsPositive ? exponent : -exponent);
-
-            if (exponent < 0)
-            {
-                if (exponent < std::numeric_limits<double>::min_exponent10 - 1)
-                    return isNegative ? -0.0 : 0.0;
-
-                *writePtr++ = '-';
-                exponent = -exponent;
-            }
-            else if (exponent > std::numeric_limits<double>::max_exponent10 + 1)
-            {
-                return isNegative ? -inf : inf;
-            }
-
-            writeExponentDigits (exponent, writePtr);
-        }
-        else if (extraExponent > 0)
-        {
-            *writePtr++ = 'e';
-            writeExponentDigits (extraExponent, writePtr);
-        }
-
-       #if JUCE_WINDOWS
-        static _locale_t locale = _create_locale (LC_ALL, "C");
-        return _strtod_l (&buffer[0], nullptr, locale);
-       #else
-        static locale_t locale = newlocale (LC_ALL_MASK, "C", nullptr);
-        #if JUCE_ANDROID
-        return (double) strtold_l (&buffer[0], nullptr, locale);
-        #else
-        return strtod_l (&buffer[0], nullptr, locale);
-        #endif
-       #endif
     }
 
     /** Parses a character string, to read a floating-point value. */
@@ -492,17 +363,82 @@ public:
         return len;
     }
 
+    /** Calls a function with each character in a range, in order, stopping early at a null
+        character.
+
+        Nothing at or after the end of the range is read. A character that the end of the
+        range cuts short is read as though a null character followed it.
+    */
+    template <typename CharPointerType, typename Callback>
+    static void forEachCharacterInRange (CharPointerType start, const CharPointerType end, Callback&& callback)
+    {
+        using CharType = typename CharPointerType::CharType;
+
+        // No encoding needs more than four bytes for a character
+        constexpr size_t maxCodeUnitsPerCharacter = 4 / sizeof (CharType);
+
+        const auto getNumCodeUnitsLeft = [&]
+        {
+            return start < end ? (size_t) (end.getAddress() - start.getAddress()) : (size_t) 0;
+        };
+
+        while (maxCodeUnitsPerCharacter <= getNumCodeUnitsLeft())
+        {
+            const auto c = start.getAndAdvance();
+
+            if (c == 0)
+                return;
+
+            callback (c);
+        }
+
+        const auto numCodeUnitsLeft = getNumCodeUnitsLeft();
+
+        if (numCodeUnitsLeft == 0)
+            return;
+
+        // Reading a character can look at the code units after its first one, so the last
+        // few are read from a copy that ends in a null.
+        CharType lastCodeUnits[maxCodeUnitsPerCharacter] {};
+        memcpy (lastCodeUnits, start.getAddress(), numCodeUnitsLeft * sizeof (CharType));
+
+        for (CharPointerType t (lastCodeUnits);;)
+        {
+            const auto c = t.getAndAdvance();
+
+            if (c == 0)
+                return;
+
+            callback (c);
+        }
+    }
+
     /** Counts the number of characters in a given string, stopping if the count exceeds
         a specified end-pointer. */
     template <typename CharPointerType>
     static size_t lengthUpTo (CharPointerType start, const CharPointerType end) noexcept
     {
         size_t len = 0;
-
-        while (start < end && start.getAndAdvance() != 0)
-            ++len;
+        forEachCharacterInRange (start, end, [&] (juce_wchar) { ++len; });
 
         return len;
+    }
+
+    /** Returns the number of bytes needed to represent a string in the encoding of the
+        destination type, not including the terminating null character.
+
+        The source is read one character at a time, and the result is the sum of the
+        sizes of those characters in the destination encoding.
+    */
+    template <typename DestCharPointerType, typename SrcCharPointerType>
+    static size_t getBytesRequiredFor (SrcCharPointerType src) noexcept
+    {
+        size_t numBytes = 0;
+
+        while (auto c = src.getAndAdvance())
+            numBytes += DestCharPointerType::getBytesRequiredFor (c);
+
+        return numBytes;
     }
 
     /** Copies null-terminated characters from one string to another. */
@@ -516,10 +452,17 @@ public:
     }
 
     /** Copies characters from one string to another, up to a null terminator
-        or a given byte size limit. */
+        or a given byte size limit.
+
+        If the limit is too small to hold a terminating null character, nothing is written
+        and zero is returned.
+    */
     template <typename DestCharPointerType, typename SrcCharPointerType>
     static size_t copyWithDestByteLimit (DestCharPointerType& dest, SrcCharPointerType src, size_t maxBytesToWrite) noexcept
     {
+        if (maxBytesToWrite < sizeof (typename DestCharPointerType::CharType))
+            return 0;
+
         auto startAddress = dest.getAddress();
         auto maxBytes = (ssize_t) maxBytesToWrite;
         maxBytes -= (ssize_t) sizeof (typename DestCharPointerType::CharType); // (allow for a terminating null)
@@ -543,10 +486,17 @@ public:
     }
 
     /** Copies characters from one string to another, up to a null terminator
-        or a given maximum number of characters. */
+        or a given maximum number of characters.
+
+        The limit includes the terminating null character, so nothing is written if it
+        is less than one.
+    */
     template <typename DestCharPointerType, typename SrcCharPointerType>
     static void copyWithCharLimit (DestCharPointerType& dest, SrcCharPointerType src, int maxChars) noexcept
     {
+        if (maxChars < 1)
+            return;
+
         while (--maxChars > 0)
         {
             auto c = src.getAndAdvance();
@@ -867,7 +817,10 @@ public:
     }
 
 private:
-    static double mulexp10 (double value, int exponent) noexcept;
+    /*  Reads a number from text that has no leading whitespace, setting end to the
+        character after it, or to text if there's no number.
+    */
+    static double readDoubleValue (const char* text, const char*& end) noexcept;
 };
 
 } // namespace juce

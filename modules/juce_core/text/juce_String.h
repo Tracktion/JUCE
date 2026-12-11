@@ -276,18 +276,23 @@ public:
     {
         jassert (startOfTextToAppend.getAddress() != nullptr && endOfTextToAppend.getAddress() != nullptr);
 
-        size_t extraBytesNeeded = 0, numChars = 1;
+        const auto forEachCharacter = [&] (auto&& callback)
+        {
+            CharacterFunctions::forEachCharacterInRange (startOfTextToAppend, endOfTextToAppend, callback);
+        };
 
-        for (auto t = startOfTextToAppend; t != endOfTextToAppend && ! t.isEmpty(); ++numChars)
-            extraBytesNeeded += CharPointerType::getBytesRequiredFor (t.getAndAdvance());
+        size_t extraBytesNeeded = 0;
+        forEachCharacter ([&] (juce_wchar c) { extraBytesNeeded += CharPointerType::getBytesRequiredFor (c); });
 
         if (extraBytesNeeded > 0)
         {
             auto byteOffsetOfNull = getByteOffsetOfEnd();
 
             preallocateBytes (byteOffsetOfNull + extraBytesNeeded);
-            CharPointerType (addBytesToPointer (text.getAddress(), byteOffsetOfNull))
-                .writeWithCharLimit (startOfTextToAppend, (int) numChars);
+
+            CharPointerType dest (addBytesToPointer (text.getAddress(), byteOffsetOfNull));
+            forEachCharacter ([&] (juce_wchar c) { dest.write (c); });
+            dest.writeNull();
         }
     }
 
@@ -1165,6 +1170,7 @@ public:
         const auto rounded = std::round (number * factor) / factor;
 
         std::stringstream ss;
+        ss.imbue (std::locale::classic());
         ss << std::fixed << std::setprecision (std::max (shift, 0)) << rounded;
         return ss.str();
     }

@@ -4,6 +4,134 @@
 
 ## Change
 
+String::fromUTF8 (const char8_t*, int) now treats its second argument as a
+number of bytes, as its documentation says and as the const char* overload
+does. It was previously treated as a number of characters.
+
+**Possible Issues**
+
+Code that passed a number of characters will get a shorter string when the
+text contains characters that take more than one byte.
+
+**Workaround**
+
+Pass the size of the buffer in bytes.
+
+**Rationale**
+
+Reading a number of characters from a buffer holding that number of bytes
+read past the end of the buffer whenever a character took more than one byte.
+
+
+## Change
+
+String::length(), CharPointer_UTF8::length() and CharPointer_UTF16::length()
+now return the number of characters that iterating over the text yields when
+the text is malformed. Well-formed text is unaffected.
+
+**Possible Issues**
+
+Malformed text has a greater length than before. In UTF-8, a continuation
+byte that no lead byte asks for is now a character of its own. In UTF-16, a
+high surrogate that isn't followed by a low surrogate no longer takes the code
+unit after it.
+
+**Workaround**
+
+No change should be needed, because the new length is the number of characters
+that reading the text produces.
+
+**Rationale**
+
+The length disagreed with the number of characters that copying or converting
+the text produced, so a buffer sized from it could be too small.
+
+
+## Change
+
+Text that isn't well-formed UTF-8 is now measured and copied as the bytes that
+a string holds. CharPointer_UTF8::getBytesRequiredFor() and
+CharPointer_UTF8::writeWithDestByteLimit(), when given a CharPointer_UTF8, and
+String::getNumBytesAsUTF8() and String::copyToUTF8(), previously counted and
+wrote a replacement character for each malformed sequence. Well-formed text is
+unaffected.
+
+**Possible Issues**
+
+Code that sizes a buffer with CharPointer_UTF8::getBytesRequiredFor() or
+String::getNumBytesAsUTF8() and then writes the text one character at a time
+may write more than that size if the text is malformed, because each malformed
+sequence is written as a three-byte replacement character. Text copied with
+String::copyToUTF8() is no longer made well-formed.
+
+**Workaround**
+
+Size a buffer that is filled one character at a time by adding up
+CharPointer_UTF8::getBytesRequiredFor() for each character. To replace
+malformed sequences, construct a String from the text using the constructor
+that takes a single CharPointer_UTF8.
+
+**Rationale**
+
+These sizes disagreed with the bytes returned by String::toRawUTF8(), so code
+that used one with the other read past the end of a string holding malformed
+UTF-8.
+
+
+## Change
+
+OpenGLContext::executeOnGLThread() no longer renders a frame after running
+the functor.
+
+**Possible Issues**
+
+Code that changed what a context draws from inside the functor, such as
+uploading a texture, and relied on the frame that followed to show the change
+will see nothing until the context next repaints.
+
+**Workaround**
+
+Call OpenGLContext::triggerRepaint() after executeOnGLThread() when the work
+changes what is drawn, or render from OpenGLRenderer::renderOpenGL().
+
+**Rationale**
+
+The frame was a side effect of waking the render thread to run the functor.
+When frames are paced from the display's vertical blank it was rendered
+between vblanks, so the context ran above the display's rate.
+
+
+## Change
+
+On Windows, an OpenGLContext with continuous repainting enabled now renders
+one frame per vertical blank of the display showing it, with the swap interval
+set to 0, rather than letting SwapBuffers block with a swap interval of 1.
+Calling setContinuousRepainting() now resets the swap interval to the default
+for the new mode.
+
+**Possible Issues**
+
+getSwapInterval() returns 0 rather than 1 for such contexts, and a swap
+interval set explicitly with setSwapInterval() is overridden when
+setContinuousRepainting() is called afterwards.
+
+**Workaround**
+
+Call setSwapInterval() after setContinuousRepainting() if a different interval
+is required.
+
+**Rationale**
+
+Some OpenGL drivers hold a lock while SwapBuffers waits for the next vertical
+blank, and every window operation in the process waits on the same lock, so a
+continuously repainting context could delay the creation of windows such as
+popup menus by several frames. Pacing frames from the display's vertical
+blank, as is already done on macOS, keeps the frame rate the same without
+blocking in the driver.
+
+
+## Change
+
 AudioFormatReader::readSamples() has been deprecated and is no longer pure
 virtual. Subclasses should override the new AudioFormatReader::readSampleData()
 instead, which receives a ChannelsSlice that takes care of converting the
