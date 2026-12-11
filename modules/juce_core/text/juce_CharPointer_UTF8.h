@@ -96,14 +96,36 @@ public:
         return *this;
     }
 
-    /** Moves this pointer back to the previous character in the string. */
+    /** Moves this pointer back to the previous character in the string.
+
+        There must be a character before the pointer. Up to four bytes before the pointer
+        are read to find where that character starts, which can be before the start of a
+        string that begins with continuation bytes.
+    */
     CharPointer_UTF8& operator--() noexcept
     {
-        int count = 0;
+        auto* previous = data - 1;
 
-        while ((*--data & 0xc0) == 0x80 && ++count < 4)
-        {}
+        // A continuation byte belongs to the nearest lead byte before it, as long as that
+        // lead byte asks for at least as many continuation bytes as there are from it to here.
+        if ((*previous & 0xc0) == 0x80)
+        {
+            for (uint32 numContinuationBytes = 1; numContinuationBytes <= maxNumExtraValues; ++numContinuationBytes)
+            {
+                auto* candidate = previous - numContinuationBytes;
+                const auto byte = (uint32) (uint8) *candidate;
 
+                if ((byte & 0xc0) == 0x80)
+                    continue;
+
+                if ((byte & 0x80) != 0 && numContinuationBytes <= getNumExtraValues (byte))
+                    previous = candidate;
+
+                break;
+            }
+        }
+
+        data = previous;
         return *this;
     }
 
@@ -179,8 +201,20 @@ public:
 
             if ((n & 0x80) != 0)
             {
-                while ((*d & 0xc0) == 0x80)
+                // A lead byte takes no more continuation bytes than it asks for, so that the
+                // length is the number of characters that iterating over the string yields.
+                if (0xc0 <= n && (*d & 0xc0) == 0x80)
+                {
                     ++d;
+
+                    if (0xe0 <= n && (*d & 0xc0) == 0x80)
+                    {
+                        ++d;
+
+                        if (0xf0 <= n && (*d & 0xc0) == 0x80)
+                            ++d;
+                    }
+                }
             }
             else if (n == 0)
                 break;
@@ -243,12 +277,19 @@ public:
     template <class CharPointer>
     static size_t getBytesRequiredFor (CharPointer text) noexcept
     {
-        size_t count = 0;
+        return CharacterFunctions::getBytesRequiredFor<CharPointer_UTF8> (text);
+    }
 
-        while (auto n = text.getAndAdvance())
-            count += getBytesRequiredFor (n);
+    /** Returns the number of bytes that would be needed to represent the given
+        string in this encoding format.
+        The value returned does NOT include the terminating null character.
 
-        return count;
+        This is the number of bytes that the string holds, whether or not they are
+        well-formed.
+    */
+    static size_t getBytesRequiredFor (CharPointer_UTF8 text) noexcept
+    {
+        return strlen (text.data);
     }
 
     /** Returns a pointer to the null character that terminates this string. */
@@ -322,6 +363,40 @@ public:
     size_t writeWithDestByteLimit (const CharPointer src, const size_t maxDestBytes) noexcept
     {
         return CharacterFunctions::copyWithDestByteLimit (*this, src, maxDestBytes);
+    }
+
+    /** Copies a source string to this pointer, advancing this pointer as it goes.
+        The maxDestBytes parameter specifies the maximum number of bytes that can be written
+        to the destination buffer before stopping.
+
+        The source's bytes are copied as they are, whether or not they are well-formed, up
+        to the last whole character that fits. If maxDestBytes is zero, nothing is written
+        and zero is returned.
+    */
+    size_t writeWithDestByteLimit (const CharPointer_UTF8 src, const size_t maxDestBytes) noexcept
+    {
+        if (maxDestBytes == 0)
+            return 0;
+
+        const auto maxBytesBeforeNull = maxDestBytes - 1;
+        auto end = src;
+
+        while (end.isNotEmpty())
+        {
+            const auto next = end + 1;
+
+            if (maxBytesBeforeNull < (size_t) (next.data - src.data))
+                break;
+
+            end = next;
+        }
+
+        const auto numBytes = (size_t) (end.data - src.data);
+        memcpy (data, src.data, numBytes);
+        data += numBytes;
+        writeNull();
+
+        return numBytes + 1;
     }
 
     /** Copies a source string to this pointer, advancing this pointer as it goes.
@@ -578,6 +653,24 @@ private:
         uint32_t increment;
     };
 
+    static constexpr uint32 maxNumExtraValues = 3;
+
+    // The number of continuation bytes that a byte with its top bit set asks for when it
+    // starts a character
+    static constexpr uint32 getNumExtraValues (uint32 firstByte) noexcept
+    {
+        uint32 bit = 0x40;
+        uint32 numExtraValues = 0;
+
+        while ((firstByte & bit) != 0 && numExtraValues < maxNumExtraValues)
+        {
+            ++numExtraValues;
+            bit >>= 1;
+        }
+
+        return numExtraValues;
+    }
+
     CharacterAndIncrement getDerefAndIncrement() const noexcept
     {
         auto byte = (signed char) *data;
@@ -586,14 +679,7 @@ private:
             return { (juce_wchar) (uint8) byte, 1 };
 
         auto n = (uint32) (uint8) byte;
-        uint32 bit = 0x40;
-        uint32 numExtraValues = 0;
-
-        while ((n & bit) != 0 && bit > 0x8)
-        {
-            ++numExtraValues;
-            bit >>= 1;
-        }
+        const auto numExtraValues = getNumExtraValues (n);
 
         static constexpr juce_wchar replacement = 0xfffd;
 
@@ -602,7 +688,7 @@ private:
 
         n &= (uint32) 0x7f >> numExtraValues;
 
-        for (decltype (numExtraValues) i = 1; i <= numExtraValues; ++i)
+        for (uint32 i = 1; i <= numExtraValues; ++i)
         {
             auto nextByte = (uint32) (uint8) data[i];
 

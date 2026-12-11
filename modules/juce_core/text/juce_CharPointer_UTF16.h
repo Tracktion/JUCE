@@ -109,7 +109,12 @@ public:
         return *this;
     }
 
-    /** Moves this pointer back to the previous character in the string. */
+    /** Moves this pointer back to the previous character in the string.
+
+        There must be a character before the pointer. Two code units before the pointer
+        are read when the one before it is a low surrogate, which can be before the start
+        of a string that begins with a low surrogate.
+    */
     CharPointer_UTF16& operator--() noexcept
     {
         data -= (CharacterFunctions::isLowSurrogate ((uint16) data[-1])
@@ -203,23 +208,10 @@ public:
     /** Returns the number of characters in this string. */
     size_t length() const noexcept
     {
-        auto* d = data;
         size_t count = 0;
 
-        for (;;)
-        {
-            auto n = (uint32) (uint16) *d++;
-
-            if (CharacterFunctions::isHighSurrogate ((juce_wchar) n))
-            {
-                if (*d++ == 0)
-                    break;
-            }
-            else if (n == 0)
-                break;
-
+        for (auto t = *this; t.isNotEmpty(); ++t)
             ++count;
-        }
 
         return count;
     }
@@ -259,13 +251,7 @@ public:
     template <class CharPointer>
     static size_t getBytesRequiredFor (CharPointer text) noexcept
     {
-        size_t count = 0;
-        juce_wchar n;
-
-        while ((n = text.getAndAdvance()) != 0)
-            count += getBytesRequiredFor (n);
-
-        return count;
+        return CharacterFunctions::getBytesRequiredFor<CharPointer_UTF16> (text);
     }
 
     /** Returns a pointer to the null character that terminates this string. */

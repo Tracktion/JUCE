@@ -86,27 +86,6 @@ public:
         return CharPointerType (unalignedPointerCast<CharType*> (bytes + offsetof (StringHolder, text)));
     }
 
-    template <typename CharPointer, typename ShouldContinueFn>
-    static CharPointerType createFromCharPointerWhile (const CharPointer text, ShouldContinueFn&& shouldContinueFn)
-    {
-        if (text.getAddress() == nullptr || text.isEmpty())
-            return CharPointerType (emptyString.text);
-
-        auto pos = text;
-        size_t numChars = 0;
-        size_t bytesNeeded = sizeof (CharType);
-
-        while (shouldContinueFn (pos, numChars) && ! pos.isEmpty())
-        {
-            bytesNeeded += CharPointerType::getBytesRequiredFor (pos.getAndAdvance());
-            ++numChars;
-        }
-
-        auto dest = createUninitialisedBytes (bytesNeeded);
-        CharPointerType (dest).writeWithCharLimit (text, (int) numChars + 1);
-        return dest;
-    }
-
     template <class CharPointer>
     static CharPointerType createFromCharPointer (const CharPointer text)
     {
@@ -116,21 +95,57 @@ public:
     template <class CharPointer>
     static CharPointerType createFromCharPointer (const CharPointer text, size_t maxChars)
     {
-        if (maxChars == 0)
+        if (maxChars == 0 || text.getAddress() == nullptr || text.isEmpty())
             return CharPointerType (emptyString.text);
 
-        return createFromCharPointerWhile (text, [maxChars] (auto, size_t numChars) { return numChars < maxChars; });
+        auto pos = text;
+        size_t numChars = 0;
+        size_t bytesNeeded = sizeof (CharType);
+
+        while (numChars < maxChars && ! pos.isEmpty())
+        {
+            bytesNeeded += CharPointerType::getBytesRequiredFor (pos.getAndAdvance());
+            ++numChars;
+        }
+
+        const auto dest = createUninitialisedBytes (bytesNeeded);
+        auto writer = dest;
+
+        for (auto reader = text; 0 < numChars; --numChars)
+            writer.write (reader.getAndAdvance());
+
+        writer.writeNull();
+        return dest;
+    }
+
+    template <class CharPointer>
+    static CharPointerType createByEncodingRange (const CharPointer start, const CharPointer end)
+    {
+        if (start.getAddress() == nullptr)
+            return CharPointerType (emptyString.text);
+
+        size_t bytesNeeded = 0;
+        CharacterFunctions::forEachCharacterInRange (start, end, [&] (juce_wchar c) { bytesNeeded += CharPointerType::getBytesRequiredFor (c); });
+
+        if (bytesNeeded == 0)
+            return CharPointerType (emptyString.text);
+
+        const auto dest = createUninitialisedBytes (bytesNeeded + sizeof (CharType));
+        auto writer = dest;
+        CharacterFunctions::forEachCharacterInRange (start, end, [&] (juce_wchar c) { writer.write (c); });
+        writer.writeNull();
+        return dest;
     }
 
     template <class CharPointer>
     static CharPointerType createFromCharPointer (const CharPointer start, const CharPointer end)
     {
-        return createFromCharPointerWhile (start, [end] (auto pos, size_t) { return pos < end; });
+        return createByEncodingRange (start, end);
     }
 
     static CharPointerType createFromCharPointer (const CharPointerType start, const CharPointerType end)
     {
-        if (start.getAddress() == nullptr || start.isEmpty())
+        if (start.getAddress() == nullptr || end <= start || start.isEmpty())
             return CharPointerType (emptyString.text);
 
         auto numBytes = (size_t) (reinterpret_cast<const char*> (end.getAddress())
@@ -143,8 +158,7 @@ public:
 
     static CharPointerType createFromFixedLength (const char* const src, const size_t numChars)
     {
-        const auto end = CharPointer_UTF8 (src + numChars);
-        return createFromCharPointerWhile (CharPointer_UTF8 (src), [end] (auto pos, size_t) { return pos < end; });
+        return createByEncodingRange (CharPointer_UTF8 (src), CharPointer_UTF8 (src + numChars));
     }
 
     //==============================================================================
@@ -460,8 +474,6 @@ namespace NumberToStringConverters
     {
         explicit StackArrayStream (char* d)
         {
-            static const std::locale classicLocale (std::locale::classic());
-            imbue (classicLocale);
             setp (d, d + charsNeededForDouble);
         }
 
@@ -469,6 +481,7 @@ namespace NumberToStringConverters
         {
             {
                 std::ostream o (this);
+                o.imbue (std::locale::classic());
 
                 if (numDecPlaces > 0)
                 {
@@ -1007,7 +1020,8 @@ int String::lastIndexOf (StringRef other) const noexcept
                 if (n.compareUpTo (other.text, len) == 0)
                     return i;
 
-                --n;
+                if (0 < i)
+                    --n;
             }
         }
     }
@@ -1029,7 +1043,8 @@ int String::lastIndexOfIgnoreCase (StringRef other) const noexcept
                 if (n.compareIgnoreCaseUpTo (other.text, len) == 0)
                     return i;
 
-                --n;
+                if (0 < i)
+                    --n;
             }
         }
     }
@@ -1435,38 +1450,41 @@ bool String::endsWithChar (const juce_wchar character) const noexcept
     return *--t == character;
 }
 
-bool String::endsWith (StringRef other) const noexcept
+static std::optional<String::CharPointerType> findStartOfLastCharacters (String::CharPointerType text, int numChars) noexcept
 {
-    auto end = text.findTerminatingNull();
-    auto otherEnd = other.text.findTerminatingNull();
+    auto result = text.findTerminatingNull();
 
-    while (end > text && otherEnd > other.text)
+    for (; 0 < numChars; --numChars)
     {
-        --end;
-        --otherEnd;
+        if (result == text)
+            return {};
 
-        if (*end != *otherEnd)
-            return false;
+        --result;
     }
 
-    return otherEnd == other.text;
+    return result;
+}
+
+// Nothing before the start of the other string may be read, so it is only read forwards
+bool String::endsWith (StringRef other) const noexcept
+{
+    const auto start = findStartOfLastCharacters (text, other.length());
+
+    return start.has_value() && start->compare (other.text) == 0;
 }
 
 bool String::endsWithIgnoreCase (StringRef other) const noexcept
 {
-    auto end = text.findTerminatingNull();
-    auto otherEnd = other.text.findTerminatingNull();
+    const auto start = findStartOfLastCharacters (text, other.length());
 
-    while (end > text && otherEnd > other.text)
-    {
-        --end;
-        --otherEnd;
+    if (! start.has_value())
+        return false;
 
-        if (end.toLowerCase() != otherEnd.toLowerCase())
+    for (auto t = *start, otherText = other.text; otherText.isNotEmpty(); ++t, ++otherText)
+        if (t.toLowerCase() != otherText.toLowerCase())
             return false;
-    }
 
-    return otherEnd == other.text;
+    return true;
 }
 
 //==============================================================================
@@ -1885,8 +1903,10 @@ int String::getTrailingIntValue() const noexcept
     int mult = 1;
     auto t = text.findTerminatingNull();
 
-    while (--t >= text)
+    while (text < t)
     {
+        --t;
+
         if (! t.isDigit())
         {
             if (*t == '-')
@@ -2147,7 +2167,7 @@ String String::fromUTF8 (const char* const buffer, int bufferSizeBytes)
 #if __cpp_char8_t
 String String::fromUTF8 (const char8_t* const buffer, int bufferSizeBytes)
 {
-    return { buffer, (size_t) bufferSizeBytes };
+    return fromUTF8 (reinterpret_cast<const char*> (buffer), bufferSizeBytes);
 }
 #endif
 
@@ -3045,6 +3065,24 @@ public:
             expectEquals (serialiseDouble (4.567, 10), String ("4.567"));
         }
 
+        beginTest ("Number formatting is independent of the global C++ locale");
+        {
+            if (const auto germanLocale = detail::tryToCreateScopedGlobalLocale ("de_DE.UTF-8"))
+            {
+                expectEquals (String (0.75), String ("0.75"));
+                expectEquals (String (1200.0, 1), String ("1200.0"));
+                expectEquals (String (1234567.5, 2, true), String ("1.23e+06"));
+                expectEquals (String (0.75).getDoubleValue(), 0.75);
+                expectEquals (String::toDecimalStringWithSignificantFigures (1234.5678, 6), String ("1234.57"));
+                expectEquals (serialiseDouble (0.75), String ("0.75"));
+                expectEquals (var (0.75).toString(), String ("0.75"));
+            }
+            else
+            {
+                logMessage ("The de_DE.UTF-8 locale is unavailable, skipping test");
+            }
+        }
+
         beginTest ("Loops");
         {
             String str (CharPointer_UTF8 ("\xc2\xaf\\_(\xe3\x83\x84)_/\xc2\xaf"));
@@ -3135,6 +3173,84 @@ public:
                 expect (s.endsWith ("trailing"));
             }
         }
+
+        beginTest ("Converting malformed UTF-8 to other encodings does not overrun the allocation");
+        {
+            // A two-byte character, then continuation bytes that belong to no character. The
+            // result is expected to have one code point for each continuation byte.
+            constexpr auto numCodePoints = 100;
+            const auto malformed = "\xc2" + std::string ((size_t) numCodePoints, '\x81');
+
+            for (const auto& s : { String::fromUTF8 (malformed.data(), (int) malformed.size()),
+                                   String (CharPointer_UTF8 (malformed.data()),
+                                           CharPointer_UTF8 (malformed.data() + malformed.size())) })
+            {
+                expectEquals ((int) s.toUTF16().length(), numCodePoints);
+                expectEquals ((int) s.toUTF32().length(), numCodePoints);
+            }
+        }
+
+        beginTest ("Writing malformed UTF-8 to a stream does not read past the end of the string");
+        {
+            // Continuation bytes that belong to no character
+            const std::string malformed (100, '\x81');
+            const auto s = String::fromUTF8 (malformed.data(), (int) malformed.size());
+
+            const auto* utf8 = s.toRawUTF8();
+            const auto numBytes = strlen (utf8);
+            const MemoryBlock storedBytes (utf8, numBytes);
+            const MemoryBlock storedBytesAndNull (utf8, numBytes + 1);
+
+            expectEquals ((int) s.getNumBytesAsUTF8(), (int) numBytes);
+
+            MemoryBlock copied (numBytes + 1);
+            expectEquals ((int) s.copyToUTF8 (static_cast<char*> (copied.getData()), copied.getSize()), (int) copied.getSize());
+            expect (copied == storedBytesAndNull);
+
+            MemoryOutputStream fromOperator, fromWriteString, fromWriteText;
+            fromOperator << s;
+            fromWriteString.writeString (s);
+            fromWriteText.writeText (s, false, false, nullptr);
+
+            expect (fromOperator.getMemoryBlock() == storedBytes);
+            expect (fromWriteString.getMemoryBlock() == storedBytesAndNull);
+            expect (fromWriteText.getMemoryBlock() == storedBytes);
+        }
+
+        beginTest ("Text that starts with malformed UTF-8 can be searched and trimmed from its end");
+        {
+            // These end where their allocations do, so that a memory checker reports any read
+            // outside them.
+            const std::vector<char> continuationBytes { '\x80', '\x80', 0 };
+            const std::vector<char> withSpace { '\x80', '\x80', ' ' };
+
+            const auto s = String::fromUTF8 (continuationBytes.data(), 2);
+            const auto spaced = String::fromUTF8 (withSpace.data(), 3);
+
+            expect (spaced.trimEnd() == s);
+            expect (spaced.endsWith (" "));
+            expect (! s.endsWith (spaced));
+
+            // These bytes can only be passed on as they are when strings store UTF-8
+            if constexpr (std::is_same_v<String::CharPointerType, CharPointer_UTF8>)
+            {
+                expect (s.endsWith (StringRef (continuationBytes.data())));
+                expect (s.endsWithIgnoreCase (StringRef (continuationBytes.data())));
+                expect (spaced.trimCharactersAtEnd (" ").endsWith (StringRef (continuationBytes.data())));
+            }
+        }
+
+       #if __cpp_char8_t
+        beginTest ("fromUTF8 reads no more than the given number of bytes");
+        {
+            // This ends where its allocation does, so that a memory checker reports any read
+            // past the end of it.
+            const std::vector<char8_t> twoCharacters { 0xc3, 0xa9, 0xc3, 0xa9 };
+
+            expectEquals (String::fromUTF8 (twoCharacters.data(), 4).length(), 2);
+            expectEquals (String::fromUTF8 (twoCharacters.data(), 2).length(), 1);
+        }
+       #endif
     }
 };
 

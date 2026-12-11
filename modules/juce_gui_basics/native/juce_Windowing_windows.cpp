@@ -1246,13 +1246,13 @@ public:
         // Complete the window initialisation on the calling thread
         setTitle (component.getName());
 
-        updateCurrentMonitorAndRefreshVBlankDispatcher (ForceRefreshDispatcher::yes);
+        vblankConnection.emplace (hwnd, static_cast<ComponentPeer::VBlankListener&> (*this));
 
         if (parentToAddTo != nullptr)
         {
             monitorUpdateTimer.emplace ([this]
                                         {
-                                            updateCurrentMonitorAndRefreshVBlankDispatcher (ForceRefreshDispatcher::yes);
+                                            updateVBlankDisplay();
                                             monitorUpdateTimer->startTimer (1000);
                                         });
         }
@@ -1268,7 +1268,7 @@ public:
         // Clean up that needs to happen on the calling thread
         suspendResumeRegistration = {};
 
-        VBlankDispatcher::getInstance()->removeListener (*this);
+        vblankConnection.reset();
 
         // do this first to avoid messages arriving for this window before it's destroyed
         JuceWindowIdentifier::setAsJUCEWindow (hwnd, false);
@@ -1733,6 +1733,11 @@ public:
         if (! isValidPeer (this)) // (in case this peer was deleted by a listener)
             return;
 
+        // WM_PAINT isn't dispatched while input is waiting, so a slow input handler would
+        // otherwise stop the window from painting
+        if (GetUpdateRect (hwnd, nullptr, FALSE))
+            handlePaintMessage();
+
         if (renderContext != nullptr)
             renderContext->onVBlank();
     }
@@ -2104,7 +2109,6 @@ private:
     double scaleFactor = 1.0;
     std::optional<double> scaleFactorOverride;
     bool inDpiChange = 0, inHandlePositionChanged = 0;
-    HMONITOR currentMonitor = nullptr;
 
     struct OwnerPosition
     {
@@ -3473,10 +3477,58 @@ private:
             }
         }
 
-        if (((wp.flags & SWP_SHOWWINDOW) != 0 && ! component.isVisible()))
-            component.setVisible (true);
-        else if (((wp.flags & SWP_HIDEWINDOW) != 0 && component.isVisible()))
-            component.setVisible (false);
+        if ((component.isCurrentlyModal() || component.isCurrentlyBlockedByAnotherModalComponent()) && component.isVisible())
+        {
+            const auto oldStyle = GetWindowLongPtr (hwnd, GWL_STYLE);
+
+            if (! wasMinimisedAfterLastPositionChange && (oldStyle & WS_MINIMIZE) != 0)
+            {
+                // When a window is minimised, Windows will set the WS_MINIMIZE style and move the
+                // window, either offscreen or to the bottom of the desktop.
+                // Unfortunately, the style change bypasses the WM_STYLECHANGING message, so we never
+                // get a chance to prevent the window from entering the minimised state.
+                // If the window has the WS_MINIMIZE style, but wasn't minimised after its last
+                // position change, then it is being minimised now. Cancel the position changes to
+                // keep the window at its previous position.
+                wp.flags |= SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                wp.flags &= ~(UINT) SWP_HIDEWINDOW;
+
+                WINDOWPLACEMENT placement;
+                placement.length = sizeof (WINDOWPLACEMENT);
+                GetWindowPlacement (hwnd, &placement);
+
+                // Windows removes the WS_MAXIMIZE style from a maximised window that is being minimised.
+                const auto maximisedStyle = (placement.flags & WPF_RESTORETOMAXIMIZED) != 0 ? WS_MAXIMIZE : 0;
+
+                // The WS_MINIMIZE style can cause the window content to go missing.
+                SetWindowLongPtr (hwnd, GWL_STYLE, (oldStyle & ~WS_MINIMIZE) | maximisedStyle);
+
+                // Windows hides the owned windows before this message is sent, and won't show
+                // them again now that the minimise has been cancelled.
+                ShowOwnedPopups (hwnd, TRUE);
+
+                MessageManager::callAsync ([ref = Component::SafePointer<Component> { &component }]
+                {
+                    if (auto* peer = ref != nullptr ? ref->getPeer() : nullptr)
+                        if (GetActiveWindow() == peer->getNativeHandle() && GetFocus() == nullptr)
+                            peer->grabFocus();
+                });
+            }
+        }
+
+        if (! visibilityChangeState.has_value() || visibilityChangeState->reason == VisibilityChangeReason::self)
+        {
+            if ((wp.flags & SWP_SHOWWINDOW) != 0 && ! component.isVisible())
+            {
+                jassert (! visibilityChangeState.has_value() || visibilityChangeState->visible == Visible::yes);
+                component.setVisible (true);
+            }
+            else if ((wp.flags & SWP_HIDEWINDOW) != 0 && component.isVisible())
+            {
+                jassert (! visibilityChangeState.has_value() || visibilityChangeState->visible == Visible::no);
+                component.setVisible (false);
+            }
+        }
 
         return 0;
     }
@@ -3572,31 +3624,10 @@ private:
         return physicalBorder->addedTo (withSnappedPosition);
     }
 
-    enum class ForceRefreshDispatcher
+    void updateVBlankDisplay()
     {
-        no,
-        yes
-    };
-
-    static void updateVBlankDispatcherForAllPeers (ForceRefreshDispatcher force = ForceRefreshDispatcher::no)
-    {
-        // There's an edge case where only top-level windows seem to get WM_SETTINGCHANGE
-        // messages, which means that if we have a plugin that opens its own top-level/desktop
-        // window, then the extra window might get a SETTINGCHANGE but the plugin window may not.
-        // If we only update the vblank dispatcher for windows that get a SETTINGCHANGE, we might
-        // miss child windows, and those windows won't be able to repaint.
-
-        for (auto i = getNumPeers(); --i >= 0;)
-            if (auto* peer = static_cast<HWNDComponentPeer*> (getPeer (i)))
-                peer->updateCurrentMonitorAndRefreshVBlankDispatcher (force);
-    }
-
-    void updateCurrentMonitorAndRefreshVBlankDispatcher (ForceRefreshDispatcher force = ForceRefreshDispatcher::no)
-    {
-        auto monitor = MonitorFromWindow (hwnd, MONITOR_DEFAULTTONULL);
-
-        if (std::exchange (currentMonitor, monitor) != monitor || force == ForceRefreshDispatcher::yes)
-            VBlankDispatcher::getInstance()->updateDisplay (*this, currentMonitor);
+        if (vblankConnection.has_value())
+            vblankConnection->displayMayHaveChanged();
     }
 
     bool handlePositionChanged()
@@ -3626,7 +3657,7 @@ private:
         }
 
         handleMovedOrResized();
-        updateCurrentMonitorAndRefreshVBlankDispatcher();
+        updateVBlankDisplay();
 
         return ! dontRepaint; // to allow non-accelerated openGL windows to draw themselves correctly
     }
@@ -3815,9 +3846,12 @@ private:
     {
         forceDisplayUpdate();
 
-        auto* dispatcher = VBlankDispatcher::getInstance();
-        dispatcher->reconfigureDisplays();
-        updateVBlankDispatcherForAllPeers (ForceRefreshDispatcher::yes);
+        // There's an edge case where only top-level windows seem to get WM_SETTINGCHANGE
+        // messages, which means that if we have a plugin that opens its own top-level/desktop
+        // window, then the extra window might get a SETTINGCHANGE but the plugin window may not.
+        // Reconfiguring the dispatcher moves every window's connection to its current display,
+        // so a window that didn't get the message is updated as well.
+        VBlankDispatcher::getInstance()->reconfigureDisplays();
     }
 
     //==============================================================================
@@ -4228,6 +4262,8 @@ private:
             {
                 const WINDOWPOS& wPos = *reinterpret_cast<WINDOWPOS*> (lParam);
 
+                wasMinimisedAfterLastPositionChange = isMinimised();
+
                 if ((wPos.flags & SWP_NOMOVE) != 0 && (wPos.flags & SWP_NOSIZE) != 0)
                 {
                     startTimer (100);
@@ -4346,20 +4382,28 @@ private:
             }
 
             case WM_SHOWWINDOW:
-                if (wParam != 0)
+            {
+                const VisibilityChangeState visibility { wParam == 0 ? Visible::no : Visible::yes,
+                                                         lParam == 0 ? VisibilityChangeReason::self : VisibilityChangeReason::other };
+                const ScopedValueSetter scopedVisibility { visibilityChangeState, std::optional { visibility } };
+
+                if (visibility.reason == VisibilityChangeReason::self)
                 {
-                    component.setVisible (true);
+                    if (visibility.visible == Visible::yes)
+                    {
+                        if (shadower == nullptr)
+                            updateShadower();
 
-                    if (shadower == nullptr)
-                        updateShadower();
+                        component.setVisible (true);
+                        handleBroughtToFront();
 
-                    handleBroughtToFront();
-
-                    if (renderContext != nullptr)
-                        renderContext->handleShowWindow();
+                        if (renderContext != nullptr)
+                            renderContext->handleShowWindow();
+                    }
                 }
 
-                break;
+                return DefWindowProc (h, message, wParam, lParam);
+            }
 
             case WM_CLOSE:
                 if (! component.isCurrentlyBlockedByAnotherModalComponent())
@@ -4944,6 +4988,7 @@ private:
 
     SharedResourcePointer<TopLevelWindowBroadcaster> topLevelWindowBroadcaster;
     IMEHandler imeHandler;
+    bool wasMinimisedAfterLastPositionChange = false;
     bool shouldIgnoreModalDismiss = false;
     bool usesMultitouch = false;
 
@@ -4970,8 +5015,30 @@ private:
     ScopedSuspendResumeNotificationRegistration suspendResumeRegistration;
     std::optional<TimedCallback> monitorUpdateTimer;
 
+    std::optional<VBlankMessageThreadConnection> vblankConnection;
+
     std::unique_ptr<RenderContext> renderContext;
     std::optional<LPARAM> captionMouseDown;
+
+    enum class Visible
+    {
+        no,
+        yes,
+    };
+
+    enum class VisibilityChangeReason
+    {
+        self,
+        other,
+    };
+
+    struct VisibilityChangeState
+    {
+        Visible visible = Visible::no;
+        VisibilityChangeReason reason = VisibilityChangeReason::self;
+    };
+
+    std::optional<VisibilityChangeState> visibilityChangeState;
 
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (HWNDComponentPeer)
