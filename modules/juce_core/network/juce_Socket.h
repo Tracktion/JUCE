@@ -160,6 +160,10 @@ public:
         If timeOutMillisecs is 0, then this method will block until the operating system
         rejects the connection (which could take a long time).
 
+        The timeout applies separately to each address that the host name resolves to, so a
+        failed attempt may take longer than timeOutMillisecs. On Windows it also applies to
+        looking up the host name, but on other platforms the lookup isn't limited.
+
         @returns  true if it succeeds, false if otherwise
         @see isConnected
     */
@@ -451,12 +455,13 @@ public:
 
 private:
     //==============================================================================
+    struct ServerAddress;
+
     SocketOptions options;
     std::atomic<int> handle { -1 };
     bool isBound = false;
-    String lastBindAddress, lastServerHost;
-    int lastServerPort = -1;
-    void* lastServerAddress = nullptr;
+    String lastBindAddress;
+    std::unique_ptr<ServerAddress> lastServerAddress;
     mutable CriticalSection readLock;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DatagramSocket)

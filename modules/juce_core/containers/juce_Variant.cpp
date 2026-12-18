@@ -222,7 +222,9 @@ struct var::VariantType
 
     static bool doubleEquals (const ValueUnion& data, const ValueUnion& otherData, const VariantType& otherType) noexcept
     {
-        return std::abs (otherType.toDouble (otherData) - data.doubleValue) < std::numeric_limits<double>::epsilon();
+        return approximatelyEqual (otherType.toDouble (otherData),
+                                   data.doubleValue,
+                                   absoluteTolerance (nextFloatDown (std::numeric_limits<double>::epsilon())));
     }
 
     static void doubleWriteToStream (const ValueUnion& data, OutputStream& output)
@@ -693,21 +695,25 @@ bool canCompare (const var& v1, const var& v2)
     return v1.type->isComparable && v2.type->isComparable;
 }
 
-static int compare (const var& v1, const var& v2)
+template <typename Comparator>
+static bool compare (const var& v1, const var& v2, Comparator&& comparator)
 {
-    if (v1.isString() && v2.isString())
-        return v1.toString().compare (v2.toString());
+    if (! canCompare (v1, v2))
+        return false;
 
-    auto diff = static_cast<double> (v1) - static_cast<double> (v2);
-    return exactlyEqual (diff, 0.0) ? 0 : (diff < 0 ? -1 : 1);
+    if (v1.isString() && v2.isString())
+        return comparator (v1.toString().compare (v2.toString()), 0);
+
+    // The comparator is applied to the values directly, so that every comparison with NaN is false
+    return comparator (static_cast<double> (v1), static_cast<double> (v2));
 }
 
 bool operator== (const var& v1, const var& v2)     { return v1.equals (v2); }
 bool operator!= (const var& v1, const var& v2)     { return ! v1.equals (v2); }
-bool operator<  (const var& v1, const var& v2)     { return canCompare (v1, v2) && compare (v1, v2) <  0; }
-bool operator>  (const var& v1, const var& v2)     { return canCompare (v1, v2) && compare (v1, v2) >  0; }
-bool operator<= (const var& v1, const var& v2)     { return canCompare (v1, v2) && compare (v1, v2) <= 0; }
-bool operator>= (const var& v1, const var& v2)     { return canCompare (v1, v2) && compare (v1, v2) >= 0; }
+bool operator<  (const var& v1, const var& v2)     { return compare (v1, v2, std::less<>{}); }
+bool operator>  (const var& v1, const var& v2)     { return compare (v1, v2, std::greater<>{}); }
+bool operator<= (const var& v1, const var& v2)     { return compare (v1, v2, std::less_equal<>{}); }
+bool operator>= (const var& v1, const var& v2)     { return compare (v1, v2, std::greater_equal<>{}); }
 
 bool operator== (const var& v1, const String& v2)  { return v1.toString() == v2; }
 bool operator!= (const var& v1, const String& v2)  { return v1.toString() != v2; }
@@ -1051,6 +1057,115 @@ public:
                 expect (v.isBinaryData() && v.getBinaryData()->getSize() == 2);
             }
         }
+
+        testCase ("Infinities are equal to themselves and ordered around all other numbers", [&]
+        {
+            const var inf { std::numeric_limits<double>::infinity() };
+            const var negativeInf { -std::numeric_limits<double>::infinity() };
+
+            for (const auto& v : { inf, negativeInf })
+            {
+                const auto copy = v;
+                expect (v == copy);
+                expect (! (v != copy));
+                expect (v.equalsWithSameType (copy));
+                expect (v <= copy);
+                expect (v >= copy);
+                expect (! (v < copy));
+                expect (! (v > copy));
+            }
+
+            const var ascending[] { negativeInf, std::numeric_limits<double>::lowest(), -1, 0.0, (int64) 1, std::numeric_limits<double>::max(), inf };
+
+            for (size_t i = 1; i < std::size (ascending); ++i)
+            {
+                const auto& lower = ascending[i - 1];
+                const auto& higher = ascending[i];
+
+                expect (lower != higher);
+                expect (higher != lower);
+                expect (lower < higher);
+                expect (higher > lower);
+                expect (! (lower >= higher));
+                expect (! (higher <= lower));
+            }
+        });
+
+        testCase ("Doubles are equal only if they differ by less than epsilon", [&]
+        {
+            constexpr auto epsilon = std::numeric_limits<double>::epsilon();
+
+            const auto expectEqual = [&] (const var& a, const var& b, bool shouldBeEqual)
+            {
+                expect ((a == b) == shouldBeEqual);
+                expect ((b == a) == shouldBeEqual);
+                expect ((a != b) != shouldBeEqual);
+                expect ((b != a) != shouldBeEqual);
+            };
+
+            expectEqual (1.0, nextFloatUp (1.0), false);
+            expectEqual (0.0, epsilon, false);
+            expectEqual (0.0, nextFloatDown (epsilon), true);
+        });
+
+        testCase ("NaN isn't equal to anything", [&]
+        {
+            const var nan { std::numeric_limits<double>::quiet_NaN() };
+
+            for (const auto& v : { nan, var { 0.0 }, var { 1 }, var { std::numeric_limits<double>::infinity() } })
+            {
+                expect (nan != v);
+                expect (v != nan);
+            }
+        });
+
+        testCase ("NaN is unordered with respect to all numbers", [&]
+        {
+            const auto expectUnordered = [&] (const var& a, const var& b)
+            {
+                expect (! (a < b));
+                expect (! (a > b));
+                expect (! (a <= b));
+                expect (! (a >= b));
+            };
+
+            const var nan { std::numeric_limits<double>::quiet_NaN() };
+            const var inf { std::numeric_limits<double>::infinity() };
+            const var negativeInf { -std::numeric_limits<double>::infinity() };
+
+            for (const auto& v : { nan, negativeInf, var { -1.5 }, var { 0 }, var { (int64) 1 }, var { true }, var { "2" }, inf })
+            {
+                expectUnordered (nan, v);
+                expectUnordered (v, nan);
+            }
+
+            // A string is converted to a number when it's compared with one
+            expectUnordered ("nan", 1);
+            expectUnordered (1, "nan");
+        });
+
+        testCase ("Strings are ordered alphabetically, and as numbers when compared with a number", [&]
+        {
+            const auto expectAscending = [&] (const var& lower, const var& higher)
+            {
+                expect (lower < higher);
+                expect (lower <= higher);
+                expect (higher > lower);
+                expect (higher >= lower);
+                expect (! (lower > higher));
+                expect (! (lower >= higher));
+                expect (! (higher < lower));
+                expect (! (higher <= lower));
+            };
+
+            expectAscending ("abc", "nan");
+            expectAscending ("10", "9");
+            expectAscending (9, "10");
+            expectAscending ("9", 10);
+
+            expect (var ("nan") <= var ("nan"));
+            expect (var ("nan") >= var ("nan"));
+        });
     }
 };
 
