@@ -95,7 +95,7 @@ namespace XWindowSystemUtilities
         static constexpr unsigned long DndVersion = 3;
 
         Atom protocols, protocolList[3], changeState, state, userTime, activeWin, pid, windowType, windowState,
-             windowStateHidden, windowStateMaximisedHorz, windowStateMaximisedVert,
+             windowStateHidden, windowStateMaximisedHorz, windowStateMaximisedVert, workArea, currentDesktop,
              XdndAware, XdndEnter, XdndLeave, XdndPosition, XdndStatus, XdndDrop, XdndFinished, XdndSelection,
              XdndTypeList, XdndActionList, XdndActionDescription, XdndActionCopy, XdndActionPrivate,
              XembedMsgType, XembedInfo, allowedActions[5], allowedMimeTypes[4], utf8String, clipboard, targets;
@@ -205,8 +205,10 @@ public:
     bool isMinimised  (::Window) const;
     void setMinimiseAllowed (::Window, int styleFlags, bool allowed) const;
     bool isFullScreen (::Window) const;
+    bool hasFullScreenState (::Window) const;
 
     void setMaximised (::Window, bool shouldBeMinimised) const;
+    void setFullScreenState (ComponentPeer&, bool shouldBeFullScreen) const;
 
     void toFront  (::Window, bool makeActive) const;
     void toBehind (::Window, ::Window otherWindow) const;
@@ -241,6 +243,8 @@ public:
     ModifierKeys getNativeRealtimeModifiers() const;
 
     Array<Displays::Display> findDisplays (float masterScale) const;
+    void setDisplaysChangedCallback (std::function<void()> callback)  { displaysChangedCallback = std::move (callback); }
+    bool hasDisplaysChangedCallback() const noexcept                  { return displaysChangedCallback != nullptr; }
 
     ::Window createKeyProxy (::Window);
     void deleteKeyProxy (::Window) const;
@@ -319,6 +323,7 @@ private:
     void updateModifierMappings() const;
 
     long getUserTime (::Window) const;
+    void activateWindow (::Window, ::Time) const;
     bool isHidden (Window) const;
     bool isIconic (Window) const;
 
@@ -327,7 +332,7 @@ private:
     //==============================================================================
     void handleKeyPressEvent        (LinuxComponentPeer*, XKeyEvent&) const;
     void handleKeyReleaseEvent      (LinuxComponentPeer*, const XKeyEvent&) const;
-    void handleWheelEvent           (LinuxComponentPeer*, int64, Point<float>, float) const;
+    void handleWheelEvent           (LinuxComponentPeer*, int64, Point<float>, float stepsX, float stepsY, bool isSmooth) const;
     void handleButtonPressEvent     (LinuxComponentPeer*, int64, Point<float>, int) const;
     void handleButtonPressEvent     (LinuxComponentPeer*, int, int, ::Time, Point<double>) const;
     void handleButtonPressEvent     (LinuxComponentPeer*, const XButtonPressedEvent&) const;
@@ -374,6 +379,12 @@ private:
    #if JUCE_USE_XSHM
     std::map<::Window, int> shmPaintsPendingMap;
    #endif
+
+    // Returns true if the displays need to be found again
+    bool updateWorkAreas (Atom changedProperty);
+
+    std::function<void()> displaysChangedCallback;
+    std::vector<Rectangle<int>> currentWorkAreas;
 
     int shmCompletionEvent = 0;
     unsigned char pointerMap[9]{};
