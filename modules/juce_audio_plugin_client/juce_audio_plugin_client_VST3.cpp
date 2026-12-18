@@ -1964,8 +1964,12 @@ private:
            #endif
 
            #if JUCE_WINDOWS && JUCE_WIN_PER_MONITOR_DPI_AWARE
-            if (detail::PluginUtilities::getHostType().isReaper())
+            const auto hostType = detail::PluginUtilities::getHostType();
+
+            if (hostType.isReaper())
                 reaperDpiChangeHandler.emplace (*this);
+            else if (hostType.isAbletonLive())
+                liveScaleChangeDeferrer.emplace (*this);
            #endif
         }
 
@@ -2064,6 +2068,11 @@ private:
                 lastReportedSize.reset();
             }
 
+           #if JUCE_WINDOWS && JUCE_WIN_PER_MONITOR_DPI_AWARE
+            if (liveScaleChangeDeferrer.has_value())
+                liveScaleChangeDeferrer->viewRemoved();
+           #endif
+
             viewRunLoop.reset();
 
             return CPluginView::removed();
@@ -2087,10 +2096,20 @@ private:
            #if JUCE_WINDOWS && JUCE_WIN_PER_MONITOR_DPI_AWARE
             if (reaperDpiChangeHandler.has_value() && reaperDpiChangeHandler->handleResizeForUnreportedDpiChange (requestedHostSize))
                 return kResultTrue;
+
+            if (liveScaleChangeDeferrer.has_value() && liveScaleChangeDeferrer->handleResizeForHeldBackScale (requestedHostSize))
+                return kResultTrue;
            #endif
 
-            const auto rounded = owner->scaleManager.convertFromHostBounds (requestedHostSize).toNearestIntEdges();
-            component->onSize (rounded.getWidth(), rounded.getHeight());
+            // A rounded size may not convert back to the size of the editor that it came from
+            const auto isEditorSize = isRoundedEditorSize (requestedHostSize);
+            const auto editorSize = component->getSizeToContainChild();
+
+            const auto hostSize = isEditorSize ? owner->scaleManager.convertToHostBounds (editorSize.toFloat())
+                                               : requestedHostSize;
+            const auto logicalSize = isEditorSize ? editorSize
+                                                  : owner->scaleManager.convertFromHostBounds (hostSize).toNearestIntEdges();
+            component->onSize (logicalSize.getWidth(), logicalSize.getHeight());
 
            #if JUCE_MAC
             if (cubase10Workaround != nullptr)
@@ -2102,7 +2121,7 @@ private:
             {
                 if (auto* peer = component->getPeer())
                 {
-                    peer->setBounds ((Rectangle { newSize->getWidth(), newSize->getHeight() }.toFloat()
+                    peer->setBounds ((hostSize.withZeroOrigin().toFloat()
                                          / peer->getPlatformScaleFactor()).toNearestInt(),
                                      false);
                 }
@@ -2121,9 +2140,7 @@ private:
             if (size == nullptr || component == nullptr || component->pluginEditor == nullptr)
                 return kResultFalse;
 
-            const auto editorBounds = component->getSizeToContainChild();
-
-            lastReportedSize = *size = lastReportedSize.value_or (createViewRect (owner->scaleManager.convertToHostBounds (editorBounds.withZeroOrigin().toFloat())));
+            lastReportedSize = *size = lastReportedSize.value_or (createViewRect (getCurrentHostSize()));
             return kResultTrue;
         }
 
@@ -2246,6 +2263,12 @@ private:
             if (reaperDpiChangeHandler.has_value())
             {
                 reaperDpiChangeHandler->applyScaleReportedByHost (scaleToApply);
+                return kResultTrue;
+            }
+
+            if (liveScaleChangeDeferrer.has_value())
+            {
+                liveScaleChangeDeferrer->applyScaleReportedByHost (scaleToApply);
                 return kResultTrue;
             }
            #endif
@@ -2398,7 +2421,13 @@ private:
 
                 if (pluginEditor != nullptr)
                 {
-                    const auto editorArea = pluginEditor->getLocalArea (this, Rectangle { w, h });
+                    const Rectangle newSize { w, h };
+
+                    // Converting to the coordinates of a transformed editor rounds the size up, so an
+                    // editor that already has this size would grow
+                    const auto editorArea = newSize == getSizeToContainChild().withZeroOrigin()
+                                          ? pluginEditor->getLocalBounds()
+                                          : pluginEditor->getLocalArea (this, newSize);
                     pluginEditor->setBoundsConstrained (editorArea.withZeroOrigin());
                 }
             }
@@ -2432,7 +2461,7 @@ private:
                     if (owner.plugFrame != nullptr)
                     {
                         auto editorBounds = getSizeToContainChild();
-                        auto newSize = owner.createViewRect (owner.owner->scaleManager.convertToHostBounds (editorBounds.withZeroOrigin().toFloat()));
+                        auto newSize = owner.createViewRect (owner.getCurrentHostSize());
 
                         owner.plugFrame->resizeView (&owner, &newSize);
                         auto host = detail::PluginUtilities::getHostType();
@@ -2475,12 +2504,51 @@ private:
             }
         }
 
-       #if JUCE_WINDOWS && JUCE_WIN_PER_MONITOR_DPI_AWARE
-        Rectangle<int> getCurrentHostSize() const
+        /*  On Windows, Cubase and Nuendo round the size of a view down to a whole number of logical
+            pixels, so the size passed to onSize() can be smaller than the size that was requested.
+        */
+        static bool hostRoundsSizesDownToLogicalPixels()
         {
-            return owner->scaleManager.convertToHostBounds (component->getSizeToContainChild().toFloat());
+           #if JUCE_WINDOWS
+            const auto host = detail::PluginUtilities::getHostType();
+            return host.isCubase() || host.isNuendo();
+           #else
+            return false;
+           #endif
         }
 
+        Rectangle<float> getUnroundedHostSize() const
+        {
+            return owner->scaleManager.convertToUnroundedHostBounds (component->getSizeToContainChild().toFloat());
+        }
+
+        Rectangle<int> getCurrentHostSize() const
+        {
+            const auto unrounded = getUnroundedHostSize();
+
+            // Rounding down here as well would make the view a whole logical pixel smaller
+            return hostRoundsSizesDownToLogicalPixels() ? unrounded.getSmallestIntegerContainer()
+                                                        : unrounded.toNearestIntEdges();
+        }
+
+        bool isRoundedEditorSize (Rectangle<int> hostSize) const
+        {
+            if (! hostRoundsSizesDownToLogicalPixels())
+                return false;
+
+            // With a global scale factor, a whole number of the editor's logical pixels may not be a
+            // whole number of the host's
+            const auto hostScale = owner->scaleManager.getHostScale().value_or (1.0f);
+            const auto smallestLogicalSize = (getCurrentHostSize().toFloat() / hostScale).getLargestIntegerWithin();
+            const auto largestLogicalSize = (getUnroundedHostSize() / hostScale).getSmallestIntegerContainer();
+
+            const auto size = hostSize.withZeroOrigin();
+
+            return size.contains ((smallestLogicalSize.toFloat() * hostScale).getLargestIntegerWithin())
+                && (largestLogicalSize.toFloat() * hostScale).getSmallestIntegerContainer().contains (size);
+        }
+
+       #if JUCE_WINDOWS && JUCE_WIN_PER_MONITOR_DPI_AWARE
         struct WindowGeometry
         {
             WindowGeometry() = delete;
@@ -2501,6 +2569,16 @@ private:
                     return {};
 
                 return Rectangle<int>::leftTopRightBottom (rect.left, rect.top, rect.right, rect.bottom);
+            }
+
+            static std::optional<Rectangle<int>> getTopLevelWindowClientSize (void* window)
+            {
+                RECT rect{};
+
+                if (window == nullptr || ! GetClientRect (getTopLevelWindow (window), &rect))
+                    return {};
+
+                return Rectangle<int> (rect.right, rect.bottom);
             }
 
             static std::optional<double> getDpiOfDisplayUnderBounds (Rectangle<int> physicalBounds)
@@ -2600,6 +2678,231 @@ private:
             std::optional<double> dpiWhenHostScaleReported;
             std::optional<Rectangle<int>> sizeRequestedWithInferredScale;
         };
+
+        class WindowMoveSizeWatcher final
+        {
+        public:
+            WindowMoveSizeWatcher (HWND windowIn, std::function<void()> callbackIn)
+                : window (windowIn), callback (std::move (callbackIn))
+            {
+                watchers.insert (this);
+            }
+
+            ~WindowMoveSizeWatcher()
+            {
+                watchers.erase (this);
+            }
+
+            HWND getWindow() const { return window; }
+
+        private:
+            struct HookRemover
+            {
+                void operator() (HWINEVENTHOOK hook) const
+                {
+                    if (hook != nullptr)
+                        UnhookWinEvent (hook);
+                }
+            };
+
+            using Hook = std::unique_ptr<std::remove_pointer_t<HWINEVENTHOOK>, HookRemover>;
+
+            Hook addHook (DWORD event) const
+            {
+                return Hook { SetWinEventHook (event,
+                                               event,
+                                               nullptr,
+                                               eventCallback,
+                                               GetCurrentProcessId(),
+                                               GetWindowThreadProcessId (window, nullptr),
+                                               WINEVENT_OUTOFCONTEXT) };
+            }
+
+            static void CALLBACK eventCallback (HWINEVENTHOOK hook, DWORD, HWND hwnd, LONG objectId, LONG, DWORD, DWORD)
+            {
+                if (objectId != OBJID_WINDOW)
+                    return;
+
+                for (auto* watcher : watchers)
+                {
+                    const auto ownsHook = std::any_of (watcher->hooks.begin(),
+                                                       watcher->hooks.end(),
+                                                       [&] (const Hook& h) { return h.get() == hook; });
+
+                    if (watcher->window != hwnd || ! ownsHook)
+                        continue;
+
+                    // The callback may destroy the watcher
+                    const auto callbackCopy = watcher->callback;
+                    callbackCopy();
+                    return;
+                }
+            }
+
+            static inline std::set<WindowMoveSizeWatcher*> watchers;
+
+            HWND window;
+            std::function<void()> callback;
+            std::array<Hook, 2> hooks { addHook (EVENT_SYSTEM_MOVESIZEEND), addHook (EVENT_OBJECT_LOCATIONCHANGE) };
+
+            JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (WindowMoveSizeWatcher)
+        };
+
+        /*  On Windows, Ableton Live reports a new content scale as soon as the user drags the
+            editor's window onto a display with a different DPI, but two things can prevent the
+            editor from being resized for the new scale straight away:
+
+            1. Until the drag has finished Live keeps the window at the size it had when the
+               drag started, so it undoes a resize requested during the drag.
+            2. The resize can move the larger part of the window back onto the display it came
+               from, which makes Live report the scale of that display again.
+
+            A change of scale is therefore held back until neither applies, so that the window
+            is resized once.
+
+            Live 12 and 13 never resize the window or the view for a new scale themselves. If a
+            later version does, applying a held back scale afterwards would leave the window the
+            wrong size, so the scale is applied as soon as the host is seen to do either.
+        */
+        class LiveScaleChangeDeferrer final
+        {
+        public:
+            explicit LiveScaleChangeDeferrer (JuceVST3Editor& editorIn) : editor (editorIn) {}
+
+            void applyScaleReportedByHost (float scale)
+            {
+                const auto currentScale = editor.owner->scaleManager.getHostScale();
+
+                // Only a window that's showing the editor at another scale has a resize to hold back
+                if (editor.systemWindow == nullptr || ! currentScale.has_value())
+                {
+                    editor.owner->scaleManager.setHostScale (scale);
+                    return;
+                }
+
+                if (approximatelyEqual (scale, *currentScale))
+                {
+                    heldBackScale.reset();
+                    return;
+                }
+
+                const auto window = WindowGeometry::getTopLevelWindow (editor.systemWindow);
+
+                if (heldBackScale.has_value() && heldBackScale->watcher.getWindow() == window)
+                    heldBackScale->scale = scale;
+                else
+                    heldBackScale.emplace (scale, editor.systemWindow, [this] { applyHeldBackScaleIfPossible(); });
+
+                applyHeldBackScaleIfPossible();
+            }
+
+            bool handleResizeForHeldBackScale (Rectangle<int> requestedHostSize)
+            {
+                const auto currentScale = editor.owner->scaleManager.getHostScale();
+
+                if (isApplyingScale || ! heldBackScale.has_value() || ! currentScale.has_value())
+                    return false;
+
+                const auto scaleChange = heldBackScale->scale / *currentScale;
+                const auto hasHostResizedViewForHeldBackScale = WindowGeometry::isCloserToScaledSize (requestedHostSize,
+                                                                                                      editor.getCurrentHostSize(),
+                                                                                                      scaleChange);
+
+                if (! hasHostResizedViewForHeldBackScale)
+                    return false;
+
+                // Applying the scale requests the exact size
+                applyHeldBackScale();
+                return true;
+            }
+
+            void viewRemoved()
+            {
+                if (heldBackScale.has_value())
+                    applyHeldBackScale();
+            }
+
+        private:
+            struct HeldBackScale
+            {
+                HeldBackScale (float scaleIn, void* systemWindow, std::function<void()> onWindowMovedOrResized)
+                    : scale (scaleIn),
+                      watcher (WindowGeometry::getTopLevelWindow (systemWindow), std::move (onWindowMovedOrResized))
+                {
+                }
+
+                float scale;
+                WindowMoveSizeWatcher watcher;
+            };
+
+            void applyHeldBackScale()
+            {
+                const auto scale = heldBackScale->scale;
+                heldBackScale.reset();
+
+                const ScopedValueSetter scope { isApplyingScale, true };
+                editor.owner->scaleManager.setHostScale (scale);
+            }
+
+            void applyHeldBackScaleIfPossible()
+            {
+                if (isApplyingScale)
+                    return;
+
+                const auto viewSize = editor.getCurrentHostSize();
+                const auto currentScale = editor.owner->scaleManager.getHostScale();
+                const auto scaleChange = heldBackScale->scale / currentScale.value_or (heldBackScale->scale);
+
+                // The window follows the view when the plug-in or the user resizes the editor, so the
+                // host has resized the window for the new scale only if the two sizes differ.
+                // The size of the window's frame depends on the DPI, so only the client area is compared.
+                const auto windowClientSize = WindowGeometry::getTopLevelWindowClientSize (editor.systemWindow);
+                const auto hasHostResizedWindow = windowClientSize.has_value()
+                                                  && WindowGeometry::isCloserToScaledSize (*windowClientSize, viewSize, scaleChange);
+
+                if (! hasHostResizedWindow)
+                {
+                    const auto window = heldBackScale->watcher.getWindow();
+
+                    GUITHREADINFO info{};
+                    info.cbSize = sizeof (info);
+
+                    const auto isWindowBeingMovedOrResized = GetGUIThreadInfo (GetWindowThreadProcessId (window, nullptr), &info)
+                                                             && (info.flags & GUI_INMOVESIZE) != 0
+                                                             && info.hwndMoveSize == window;
+
+                    if (isWindowBeingMovedOrResized)
+                        return;
+
+                    if (const auto windowBounds = WindowGeometry::getTopLevelWindowBounds (editor.systemWindow))
+                    {
+                        const auto resizedViewSize = (viewSize.toFloat() * scaleChange).toNearestIntEdges();
+                        const auto widthChange = resizedViewSize.getWidth() - viewSize.getWidth();
+                        const auto heightChange = resizedViewSize.getHeight() - viewSize.getHeight();
+
+                        // Live keeps the top-left corner of the window in place when the view is resized
+                        const auto resizedWindowBounds = windowBounds->withSize (windowBounds->getWidth() + widthChange,
+                                                                                 windowBounds->getHeight() + heightChange);
+
+                        const auto dpi = WindowGeometry::getDpiOfDisplayUnderBounds (*windowBounds);
+                        const auto resizedDpi = WindowGeometry::getDpiOfDisplayUnderBounds (resizedWindowBounds);
+
+                        const auto wouldResizeChangeDpiOfDisplayUnderWindow = dpi.has_value()
+                                                                              && resizedDpi.has_value()
+                                                                              && ! approximatelyEqual (*dpi, *resizedDpi);
+
+                        if (wouldResizeChangeDpiOfDisplayUnderWindow)
+                            return;
+                    }
+                }
+
+                applyHeldBackScale();
+            }
+
+            JuceVST3Editor& editor;
+            std::optional<HeldBackScale> heldBackScale;
+            bool isApplyingScale = false;
+        };
        #endif
 
         //==============================================================================
@@ -2608,6 +2911,7 @@ private:
 
        #if JUCE_WINDOWS && JUCE_WIN_PER_MONITOR_DPI_AWARE
         std::optional<ReaperDpiChangeHandler> reaperDpiChangeHandler;
+        std::optional<LiveScaleChangeDeferrer> liveScaleChangeDeferrer;
        #endif
 
         VSTComSmartPtr<JuceVST3EditController> owner;

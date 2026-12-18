@@ -209,7 +209,6 @@ public:
 
         updateScaleFactorFromNewBounds (correctedNewBounds, true);
         physicalBounds = correctedNewBounds;
-        fullScreen = isNowFullScreen;
 
         const WeakReference deletionChecker (&component);
 
@@ -225,6 +224,9 @@ public:
                                                                                  isNowFullScreen);
             moveResizeSerial = jmax (moveResizeSerial, optionalSerial.value_or (0));
         }
+
+        // The code above needs the previous state to detect a window leaving full screen.
+        fullScreen = isNowFullScreen;
 
         if (deletionChecker != nullptr)
         {
@@ -306,6 +308,7 @@ public:
 
     void setVisible (bool shouldBeVisible) override
     {
+        hasRequestedMapping |= shouldBeVisible;
         XWindowSystem::getInstance()->setVisible (windowH, shouldBeVisible);
     }
 
@@ -316,13 +319,21 @@ public:
 
     void setMinimised (bool shouldBeMinimised) override
     {
-        if (shouldBeMinimised && isModalOrBlockedByModal())
-            return;
-
         if (shouldBeMinimised)
-            XWindowSystem::getInstance()->setMinimised (windowH, shouldBeMinimised);
-        else
-            setVisible (true);
+        {
+            if (! isModalOrBlockedByModal())
+                XWindowSystem::getInstance()->setMinimised (windowH, true);
+
+            return;
+        }
+
+        const auto wasMinimised = isMinimised();
+        setVisible (true);
+
+        // Some window managers, including Mutter, keep a minimised window mapped, so mapping it
+        // doesn't restore it.
+        if (wasMinimised)
+            XWindowSystem::getInstance()->setMinimised (windowH, false);
     }
 
     bool isMinimised() const override
@@ -351,7 +362,8 @@ public:
         {
             const auto usingNativeTitleBar = ((getStyleFlags() & windowHasTitleBar) != 0);
 
-            if (usingNativeTitleBar)
+            // The window manager may have maximised a window that has no native title bar.
+            if (usingNativeTitleBar || ! shouldBeFullScreen)
                 XWindowSystem::getInstance()->setMaximised (windowH, shouldBeFullScreen);
 
             if (shouldBeFullScreen)
@@ -527,7 +539,20 @@ public:
         }
 
         physicalBounds = XWindowSystem::getInstance()->getWindowBounds (windowH, parentWindow);
-        fullScreen = XWindowSystem::getInstance()->isFullScreen (windowH);
+
+        // Some window managers don't report that a window is maximised while it has the full-screen state
+        if (! XWindowSystem::getInstance()->hasFullScreenState (windowH))
+        {
+            const auto isMaximised = XWindowSystem::getInstance()->isFullScreen (windowH);
+            const auto wasMaximised = std::exchange (maximisedByWindowManager, isMaximised);
+            const auto usingNativeTitleBar = (getStyleFlags() & windowHasTitleBar) != 0;
+
+            // Without a native title bar, setFullScreen only resizes the window, so the window manager
+            // doesn't report it as maximised.
+            if (usingNativeTitleBar || isMaximised != wasMaximised)
+                fullScreen = isMaximised;
+        }
+
         updateScaleFactorFromNewBounds (physicalBounds, true);
 
         if (isConstrainedNativeWindow())
@@ -575,6 +600,7 @@ public:
     //==============================================================================
     static bool isActiveApplication;
     bool focused = false;
+    bool hasRequestedMapping = false;
     bool inConfigureNotifyHandler = false;
 
     unsigned long getMoveResizeSerial() const
@@ -811,7 +837,7 @@ private:
     std::optional<Rectangle<int>> boundsForTransientWindows;
     std::optional<Point<int>> hostScreenPosition;
     ComponentPeer::OptionalBorderSize windowBorder;
-    bool fullScreen = false, isAlwaysOnTop = false;
+    bool fullScreen = false, maximisedByWindowManager = false, isAlwaysOnTop = false;
     std::optional<double> scaleFactorOverride;
     double currentScaleFactor = 1.0;
     Array<Component*> glRepaintListeners;
@@ -841,17 +867,56 @@ JUCE_API void JUCE_CALLTYPE Process::makeForegroundProcess()  {}
 JUCE_API void JUCE_CALLTYPE Process::hide()                   {}
 
 //==============================================================================
+static void setBoundsKeepingFullScreenState (Component& comp, Rectangle<int> bounds)
+{
+    // If the state is cleared, even briefly, the window's bounds from before it was full screen are lost
+    if (auto* peer = comp.getPeer(); peer != nullptr && peer->isFullScreen())
+        peer->setBounds (detail::ScalingHelpers::scaledScreenPosToUnscaled (comp, bounds), true);
+    else
+        comp.setBounds (bounds);
+}
+
 void Desktop::setKioskComponent (Component* comp, bool enableOrDisable, bool)
 {
+    const auto setFullScreenState = [&]
+    {
+        if (auto* peer = comp->getPeer())
+            XWindowSystem::getInstance()->setFullScreenState (*peer, enableOrDisable);
+    };
+
+    // The window manager restores the bounds that the window had when the state was added. Bounds that
+    // are requested after the state is removed can lose the height of a title bar that is being restored.
     if (enableOrDisable)
-        comp->setBounds (getDisplays().getDisplayForRect (comp->getScreenBounds())->logicalBounds.getSmallestIntegerContainer());
+    {
+        setFullScreenState();
+        setBoundsKeepingFullScreenState (*comp, getDisplays().getDisplayForRect (comp->getScreenBounds())->logicalBounds.getSmallestIntegerContainer());
+        return;
+    }
+
+    // A full-screen window that already covered the display keeps the state. The window manager may
+    // have set it before kiosk mode, and would restore the bounds from before the window was full screen.
+    const auto* peer = comp->getPeer();
+    const auto keepsState = peer != nullptr && peer->isFullScreen() && comp->getBounds() == kioskComponentOriginalBounds;
+
+    setBoundsKeepingFullScreenState (*comp, kioskComponentOriginalBounds);
+
+    if (! keepsState)
+        setFullScreenState();
 }
 
 void Displays::findDisplays (const Desktop& desktop)
 {
-    if (XWindowSystem::getInstance()->getDisplay() != nullptr)
+    if (auto* windowSystem = XWindowSystem::getInstance(); windowSystem->getDisplay() != nullptr)
     {
-        displays = XWindowSystem::getInstance()->findDisplays (desktop.getGlobalScaleFactor());
+        // The callback re-enters findDisplays() through refresh(), so register it only once.
+        if (! windowSystem->hasDisplaysChangedCallback())
+            windowSystem->setDisplaysChangedCallback ([]
+            {
+                if (auto* currentDesktop = Desktop::getInstanceWithoutCreating())
+                    currentDesktop->displays->refresh();
+            });
+
+        displays = windowSystem->findDisplays (desktop.getGlobalScaleFactor());
 
         if (! displays.isEmpty())
             updateToLogical();
