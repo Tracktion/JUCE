@@ -214,6 +214,7 @@ public:
     void toBehind (::Window, ::Window otherWindow) const;
 
     bool isFocused (::Window) const;
+    bool isWindowOfFocusedClient (::Window) const;
     bool grabFocus (::Window) const;
 
     bool canUseSemiTransparentWindows() const;
@@ -347,6 +348,8 @@ private:
     void handleExposeEvent          (LinuxComponentPeer*, XExposeEvent&) const;
     void handleConfigureNotifyEvent (LinuxComponentPeer*, XConfigureEvent&) const;
     void handleGravityNotify        (LinuxComponentPeer*) const;
+    void handleReparentNotify       (LinuxComponentPeer*, const XReparentEvent&) const;
+    void handleHostWindowMoved      (LinuxComponentPeer*) const;
     void propertyNotifyEvent        (LinuxComponentPeer*, const XPropertyEvent&) const;
     void handleMappingNotify        (XMappingEvent&) const;
     void handleClientMessageEvent   (LinuxComponentPeer*, XClientMessageEvent&, XEvent&) const;
