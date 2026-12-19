@@ -2533,6 +2533,42 @@ bool XWindowSystem::isFocused (::Window windowH) const
     return isParentWindowOf (windowH, focusedWindow);
 }
 
+// Processes are compared through _NET_WM_PID, which most toolkits set. Without it, only the
+// top-level window that contains windowH counts.
+bool XWindowSystem::isWindowOfFocusedClient (::Window windowH) const
+{
+    jassert (windowH != 0);
+
+    int revert = 0;
+    Window focusedWindow = 0;
+    XWindowSystemUtilities::ScopedXLock xLock;
+    X11Symbols::getInstance()->xGetInputFocus (display, &focusedWindow, &revert);
+
+    if (focusedWindow == None || focusedWindow == PointerRoot)
+        return false;
+
+    const auto topLevel = findTopLevelClientWindowOf (windowH);
+    const auto focusedTopLevel = findTopLevelClientWindowOf (focusedWindow);
+
+    if (topLevel == focusedTopLevel)
+        return true;
+
+    const auto getPid = [this] (::Window w) -> std::optional<unsigned long>
+    {
+        XWindowSystemUtilities::GetXProperty prop (display, w, atoms.pid, 0, 1, false, XA_CARDINAL);
+
+        if (! prop.success || prop.actualFormat != 32 || prop.numItems != 1 || prop.data == nullptr)
+            return {};
+
+        unsigned long pid = 0;
+        memcpy (&pid, prop.data, sizeof (unsigned long));
+        return pid;
+    };
+
+    const auto pid = getPid (topLevel);
+    return pid.has_value() && pid == getPid (focusedTopLevel);
+}
+
 ::Window XWindowSystem::getFocusWindow (::Window windowH) const
 {
     jassert (windowH != 0);
@@ -4018,7 +4054,7 @@ void XWindowSystem::handleWindowMessage (LinuxComponentPeer* peer, XEvent& event
         case ClientMessage:         handleClientMessageEvent   (peer, event.xclient, event);           break;
         case SelectionNotify:       dragAndDropStateMap[peer].handleDragAndDropSelection (event);      break;
         case ConfigureNotify:       handleConfigureNotifyEvent (peer, event.xconfigure);               break;
-        case ReparentNotify:
+        case ReparentNotify:        handleReparentNotify       (peer, event.xreparent);                break;
         case GravityNotify:         handleGravityNotify (peer);                                        break;
         case SelectionClear:        dragAndDropStateMap[peer].handleExternalSelectionClear();          break;
         case SelectionRequest:      dragAndDropStateMap[peer].handleExternalSelectionRequest (event);  break;
@@ -4468,6 +4504,34 @@ void XWindowSystem::handleGravityNotify (LinuxComponentPeer* peer) const
     peer->handleMovedOrResized();
 }
 
+void XWindowSystem::handleReparentNotify (LinuxComponentPeer* peer, const XReparentEvent& reparentEvent) const
+{
+    // A window manager reparents a top-level window into its frame, which doesn't embed the window
+    if (peer->getParentWindow() != 0 && reparentEvent.window == peer->getWindowHandle())
+        peer->setParentWindow (reparentEvent.parent);
+
+    handleGravityNotify (peer);
+}
+
+void XWindowSystem::handleHostWindowMoved (LinuxComponentPeer* peer) const
+{
+    XEvent reparentEvent;
+
+    // The window that moved may be one that the peer has just been moved into, in which case the
+    // event that tells the peer about its new parent is still waiting behind this one
+    const auto wasReparented = std::invoke ([&]
+    {
+        XWindowSystemUtilities::ScopedXLock xLock;
+        return X11Symbols::getInstance()->xCheckTypedWindowEvent (display, peer->getWindowHandle(), ReparentNotify, &reparentEvent) != 0;
+    });
+
+    if (wasReparented)
+        handleReparentNotify (peer, reparentEvent.xreparent);
+
+    if (ComponentPeer::isValidPeer (peer))
+        peer->hostWindowMoved();
+}
+
 bool XWindowSystem::isIconic (Window w) const
 {
     jassert (w != 0);
@@ -4747,7 +4811,12 @@ void XWindowSystem::dismissBlockingModals (LinuxComponentPeer* peer, const XConf
 
     const auto peerHandle = peer->getWindowHandle();
 
-    if (configure.window != peerHandle && isParentWindowOf (configure.window, peerHandle))
+    if (configure.window == peerHandle || ! isParentWindowOf (configure.window, peerHandle))
+        return;
+
+    // A window manager also configures the frame of a window to restack it, which leaves the
+    // window where it was
+    if (peer->hasMovedFromLastKnownScreenPosition())
         dismissBlockingModals (peer);
 }
 
@@ -4883,7 +4952,7 @@ void XWindowSystem::windowMessageReceive (XEvent& event)
                 if (i < ComponentPeer::getNumPeers())
                     if (auto* peer = dynamic_cast<LinuxComponentPeer*> (ComponentPeer::getPeer (i)))
                         if (peer->getParentWindow() != 0 && instance->isParentWindowOf (event.xconfigure.window, peer->getWindowHandle()))
-                            peer->hostWindowMoved();
+                            instance->handleHostWindowMoved (peer);
         }
     }
     else if (event.xany.type == KeymapNotify)

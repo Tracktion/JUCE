@@ -60,7 +60,10 @@ public:
         parentWindow = parentToAddTo;
 
         if (parentWindow != 0)
+        {
             hostScreenPosition = instance->getScreenPosition (parentWindow);
+            lastKnownScreenPosition = instance->getScreenPosition (windowH);
+        }
 
         setTitle (component.getName());
         updateTransientFor();
@@ -170,11 +173,33 @@ public:
         const auto newPosition = instance->getScreenPosition (parentWindow);
         const auto oldPosition = std::exchange (hostScreenPosition, newPosition);
 
-        if (! oldPosition.has_value() || newPosition == *oldPosition)
+        if (newPosition == oldPosition)
             return;
 
         updateWindowBounds();
-        moveWindowsTransientFor (instance->findTopLevelClientWindowOf (parentWindow), newPosition - *oldPosition);
+
+        // A window manager may only start to manage the host's window after this window has been
+        // moved into it, which changes the top-level window that is found for the host
+        updateTransientForOfAssociatedWindows();
+
+        if (oldPosition.has_value())
+            moveWindowsTransientFor (instance->findTopLevelClientWindowOf (parentWindow), newPosition - *oldPosition);
+    }
+
+    bool hasMovedFromLastKnownScreenPosition()
+    {
+        const auto newPosition = XWindowSystem::getInstance()->getScreenPosition (windowH);
+        const auto oldPosition = std::exchange (lastKnownScreenPosition, newPosition);
+
+        return oldPosition.has_value() && *oldPosition != newPosition;
+    }
+
+    void updateTransientForOfAssociatedWindows()
+    {
+        for (int i = 0; i < getNumPeers(); ++i)
+            if (auto* other = dynamic_cast<LinuxComponentPeer*> (getPeer (i)))
+                if (auto* associated = other->getAssociatedComponent(); associated != nullptr && associated->getPeer() == this)
+                    other->updateTransientFor();
     }
 
     void moveWindowsTransientFor (::Window transientParent, Point<int> delta)
@@ -418,7 +443,7 @@ public:
 
     void toFront (bool makeActive) override
     {
-        if (makeActive)
+        if (makeActive && component.isVisible())
         {
             setVisible (true);
             grabFocus();
@@ -520,7 +545,13 @@ public:
 
     //==============================================================================
     ::Window getParentWindow()                         { return parentWindow; }
-    void setParentWindow (::Window newParent)          { parentWindow = newParent; }
+
+    void setParentWindow (::Window newParent)
+    {
+        parentWindow = newParent;
+        hostScreenPosition.reset();
+        updateTransientForOfAssociatedWindows();
+    }
 
     //==============================================================================
     bool isConstrainedNativeWindow() const
@@ -538,7 +569,10 @@ public:
             return;
         }
 
-        physicalBounds = XWindowSystem::getInstance()->getWindowBounds (windowH, parentWindow);
+        auto* instance = XWindowSystem::getInstance();
+        physicalBounds = instance->getWindowBounds (windowH, parentWindow);
+        lastKnownScreenPosition = parentWindow == 0 ? physicalBounds.getTopLeft()
+                                                    : physicalBounds.getTopLeft() + instance->getPhysicalParentScreenPosition();
 
         // Some window managers don't report that a window is maximised while it has the full-screen state
         if (! XWindowSystem::getInstance()->hasFullScreenState (windowH))
@@ -835,7 +869,7 @@ private:
     ::Window windowH = {}, parentWindow = {};
     Rectangle<int> physicalBounds;
     std::optional<Rectangle<int>> boundsForTransientWindows;
-    std::optional<Point<int>> hostScreenPosition;
+    std::optional<Point<int>> hostScreenPosition, lastKnownScreenPosition;
     ComponentPeer::OptionalBorderSize windowBorder;
     bool fullScreen = false, maximisedByWindowManager = false, isAlwaysOnTop = false;
     std::optional<double> scaleFactorOverride;
@@ -865,6 +899,27 @@ JUCE_API bool JUCE_CALLTYPE Process::isForegroundProcess()    { return LinuxComp
 
 JUCE_API void JUCE_CALLTYPE Process::makeForegroundProcess()  {}
 JUCE_API void JUCE_CALLTYPE Process::hide()                   {}
+
+// A component embedded in another process's window, such as a plug-in editor hosted out of process,
+// is in the foreground when that process has the input focus, even though this process may never
+// receive it.
+bool detail::WindowingHelpers::isEmbeddedInForegroundProcess (Component* c)
+{
+    if (c == nullptr)
+        return false;
+
+    auto* peer = c->getPeer();
+
+    if (peer == nullptr)
+        return true;
+
+    auto* linuxPeer = dynamic_cast<LinuxComponentPeer*> (peer);
+
+    if (linuxPeer == nullptr || linuxPeer->getParentWindow() == 0)
+        return false;
+
+    return XWindowSystem::getInstance()->isWindowOfFocusedClient (linuxPeer->getParentWindow());
+}
 
 //==============================================================================
 static void setBoundsKeepingFullScreenState (Component& comp, Rectangle<int> bounds)
