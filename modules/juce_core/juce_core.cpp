@@ -162,7 +162,10 @@
 #include "misc/juce_ScopeGuard.cpp"
 #include "network/juce_MACAddress.cpp"
 
+#include "detail/juce_FunctionPointerDestructor.h"
+
 #if ! JUCE_WINDOWS
+ #include "native/juce_PosixFileDescriptor.cpp"
  #include "native/juce_SharedCode_posix.h"
  #include "native/juce_NamedPipe_posix.cpp"
 #else
@@ -170,7 +173,6 @@
 #endif
 
 #include "zip/juce_zlib.h"
-#include "detail/juce_FunctionPointerDestructor.h"
 #include "network/juce_NamedPipe.cpp"
 #include "network/juce_Socket.cpp"
 #include "network/juce_IPAddress.cpp"
@@ -316,6 +318,9 @@
  #include "text/juce_CharPointer_UTF8_test.cpp"
  #include "text/juce_CharPointer_UTF16_test.cpp"
  #include "text/juce_CharPointer_UTF32_test.cpp"
+ #if ! JUCE_WASM
+  #include "threads/juce_DynamicLibrary_test.cpp"
+ #endif
  #if JUCE_MAC || JUCE_IOS
   #include "native/juce_ObjCHelpers_mac_test.mm"
  #endif

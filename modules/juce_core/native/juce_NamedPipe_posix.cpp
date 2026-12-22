@@ -51,9 +51,6 @@ public:
 
     ~Pimpl()
     {
-        pipeIn .close();
-        pipeOut.close();
-
         if (createdPipe)
         {
             if (createdFifoIn)  unlink (pipeInName.toUTF8());
@@ -63,7 +60,7 @@ public:
 
     bool connect (int timeOutMilliseconds)
     {
-        return openPipe (true, getTimeoutEnd (timeOutMilliseconds)) != invalidPipe;
+        return openPipe (true, getTimeoutEnd (timeOutMilliseconds)) != -1;
     }
 
     int read (char* destBuffer, int maxBytesToRead, int timeOutMilliseconds)
@@ -85,10 +82,7 @@ public:
                 if (! (error == EWOULDBLOCK || error == EAGAIN) || stopReadOperation.load() || hasExpired (timeoutEnd))
                     return -1;
 
-                const int maxWaitingTime = 30;
-                waitForInput (pipe, timeoutEnd == 0 ? maxWaitingTime
-                                                    : jmin (maxWaitingTime,
-                                                            (int) (timeoutEnd - Time::getMillisecondCounter())));
+                waitForInput (pipe, getWaitingTime (timeoutEnd));
                 continue;
             }
 
@@ -105,7 +99,7 @@ public:
 
         const auto pipe = openPipe (false, timeoutEnd);
 
-        if (pipe == invalidPipe)
+        if (pipe == -1)
             return -1;
 
         int bytesWritten = 0;
@@ -118,12 +112,9 @@ public:
             if (numWritten < 0)
             {
                 const auto error = errno;
-                const int maxWaitingTime = 30;
 
                 if (error == EWOULDBLOCK || error == EAGAIN)
-                    waitToWrite (pipe, timeoutEnd == 0 ? maxWaitingTime
-                                                       : jmin (maxWaitingTime,
-                                                               (int) (timeoutEnd - Time::getMillisecondCounter())));
+                    waitToWrite (pipe, getWaitingTime (timeoutEnd));
                 else
                     return -1;
 
@@ -150,8 +141,6 @@ public:
         return createdFifoIn && createdFifoOut;
     }
 
-    static constexpr auto invalidPipe = -1;
-
     class PipeDescriptor
     {
     public:
@@ -161,37 +150,28 @@ public:
             {
                 const ScopedReadLock l (mutex);
 
-                if (descriptor != invalidPipe)
-                    return descriptor;
+                if (descriptor.isValid())
+                    return descriptor.get();
             }
 
             const ScopedWriteLock l (mutex);
-            return descriptor = fn();
-        }
 
-        void close()
-        {
-            {
-                const ScopedReadLock l (mutex);
+            // Another thread may have opened the pipe while this one was waiting for the lock
+            if (! descriptor.isValid())
+                descriptor = fn();
 
-                if (descriptor == invalidPipe)
-                    return;
-            }
-
-            const ScopedWriteLock l (mutex);
-            ::close (descriptor);
-            descriptor = invalidPipe;
+            return descriptor.get();
         }
 
         int get()
         {
             const ScopedReadLock l (mutex);
-            return descriptor;
+            return descriptor.get();
         }
 
     private:
         ReadWriteLock mutex;
-        int descriptor = invalidPipe;
+        detail::PosixFileDescriptor descriptor;
     };
 
     const String pipeInName, pipeOutName;
@@ -214,13 +194,24 @@ private:
         return timeoutEnd != 0 && Time::getMillisecondCounter() >= timeoutEnd;
     }
 
-    int openPipe (const String& name, int flags, uint32 timeoutEnd)
+    static int getWaitingTime (uint32 timeoutEnd)
+    {
+        constexpr auto maxWaitingTime = 30;
+
+        if (timeoutEnd == 0)
+            return maxWaitingTime;
+
+        // A negative time means no timeout, so this must be 0 if the timeout has already expired
+        return jlimit (0, maxWaitingTime, (int) (timeoutEnd - Time::getMillisecondCounter()));
+    }
+
+    detail::PosixFileDescriptor openFifo (const String& name, int flags, uint32 timeoutEnd) const
     {
         for (;;)
         {
-            auto p = ::open (name.toUTF8(), flags);
+            detail::PosixFileDescriptor p { ::open (name.toUTF8(), flags) };
 
-            if (p != invalidPipe || hasExpired (timeoutEnd) || stopReadOperation.load())
+            if (p.isValid() || hasExpired (timeoutEnd) || stopReadOperation.load())
                 return p;
 
             Thread::sleep (2);
@@ -230,14 +221,14 @@ private:
     int openPipe (bool isInput, uint32 timeoutEnd)
     {
         auto& pipe = isInput ? pipeIn : pipeOut;
-        const auto flags = (isInput ? O_RDWR : O_WRONLY) | O_NONBLOCK;
+        const auto flags = (isInput ? O_RDWR : O_WRONLY) | O_NONBLOCK | O_CLOEXEC;
 
         const String& pipeName = isInput ? (createdPipe ? pipeInName : pipeOutName)
                                          : (createdPipe ? pipeOutName : pipeInName);
 
         return pipe.get ([this, &pipeName, &flags, &timeoutEnd]
         {
-            return openPipe (pipeName, flags, timeoutEnd);
+            return openFifo (pipeName, flags, timeoutEnd);
         });
     }
 

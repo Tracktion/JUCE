@@ -120,6 +120,58 @@ public:
         auto output = p.readAllProcessOutput();
         expect (output.isNotEmpty());
       #endif
+
+      #if JUCE_MAC || JUCE_LINUX || JUCE_BSD
+        const auto runScript = [] (ChildProcess& process, const String& script)
+        {
+            return process.start (StringArray { "/bin/sh", "-c", script });
+        };
+
+        beginTest ("The exit code is kept after the process has ended");
+        {
+            ChildProcess process;
+            expect (runScript (process, "exit 5"));
+            expect (process.waitForProcessToFinish (5000));
+            expectEquals ((int) process.getExitCode(), 5);
+
+            expect (! process.isRunning());
+            expectEquals ((int) process.getExitCode(), 5);
+        }
+
+        beginTest ("Asking for the exit code of a running process doesn't change it");
+        {
+            ChildProcess process;
+            expect (runScript (process, "sleep 0.2; exit 5"));
+            expectEquals ((int) process.getExitCode(), 0);
+            expect (process.waitForProcessToFinish (5000));
+            expectEquals ((int) process.getExitCode(), 5);
+        }
+
+        beginTest ("The pipe is only closed once");
+        {
+            auto process = std::make_unique<ChildProcess>();
+            expect (runScript (*process, "echo output"));
+            expectEquals (process->readAllProcessOutput(), String ("output\n"));
+
+            errno = 0;
+            process.reset();
+            expect (errno != EBADF);
+        }
+
+        beginTest ("Open files aren't inherited");
+        {
+            const TemporaryFile file;
+            const String contents ("file contents");
+            expect (file.getFile().replaceWithText (contents));
+
+            const FileInputStream stream (file.getFile());
+            expect (stream.openedOk());
+
+            ChildProcess process;
+            expect (runScript (process, "for f in /dev/fd/[3-9] /dev/fd/[1-9][0-9]*; do if [ -f \"$f\" ]; then cat \"$f\"; fi; done"));
+            expect (! process.readAllProcessOutput().contains (contents));
+        }
+      #endif
     }
 };
 

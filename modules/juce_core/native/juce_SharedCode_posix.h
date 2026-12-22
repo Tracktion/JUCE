@@ -456,7 +456,7 @@ Result File::createDirectoryInternal (const String& fileName) const
 }
 
 //==============================================================================
-int64 juce_fileSetPosition (detail::NativeFileHandle handle, int64 pos)
+int64 juce_fileSetPosition (const detail::NativeFileHandle& handle, int64 pos)
 {
     if (handle.isValid() && lseek (handle.get(), (off_t) pos, SEEK_SET) == pos)
         return pos;
@@ -466,19 +466,13 @@ int64 juce_fileSetPosition (detail::NativeFileHandle handle, int64 pos)
 
 void FileInputStream::openHandle()
 {
-    auto f = open (file.getFullPathName().toUTF8(), O_RDONLY);
+    fileHandle.reset (open (file.getFullPathName().toUTF8(), O_RDONLY | O_CLOEXEC));
 
-    if (f != -1)
-        fileHandle.set (f);
-    else
+    if (! fileHandle.isValid())
         status = getResultForErrno();
 }
 
-FileInputStream::~FileInputStream()
-{
-    if (fileHandle.isValid())
-        close (fileHandle.get());
-}
+FileInputStream::~FileInputStream() = default;
 
 size_t FileInputStream::readInternal (void* buffer, size_t numBytes)
 {
@@ -503,20 +497,16 @@ void FileOutputStream::openHandle()
 {
     if (file.exists())
     {
-        auto f = open (file.getFullPathName().toUTF8(), O_RDWR);
+        fileHandle.reset (open (file.getFullPathName().toUTF8(), O_RDWR | O_CLOEXEC));
 
-        if (f != -1)
+        if (fileHandle.isValid())
         {
-            currentPosition = lseek (f, 0, SEEK_END);
+            currentPosition = lseek (fileHandle.get(), 0, SEEK_END);
 
-            if (currentPosition >= 0)
-            {
-                fileHandle.set (f);
-            }
-            else
+            if (currentPosition < 0)
             {
                 status = getResultForErrno();
-                close (f);
+                fileHandle.reset();
             }
         }
         else
@@ -526,22 +516,16 @@ void FileOutputStream::openHandle()
     }
     else
     {
-        auto f = open (file.getFullPathName().toUTF8(), O_RDWR | O_CREAT, 00644);
+        fileHandle.reset (open (file.getFullPathName().toUTF8(), O_RDWR | O_CREAT | O_CLOEXEC, 00644));
 
-        if (f != -1)
-            fileHandle.set (f);
-        else
+        if (! fileHandle.isValid())
             status = getResultForErrno();
     }
 }
 
 void FileOutputStream::closeHandle()
 {
-    if (fileHandle.isValid())
-    {
-        close (fileHandle.get());
-        fileHandle.invalidate();
-    }
+    fileHandle.reset();
 }
 
 ssize_t FileOutputStream::writeInternal (const void* data, size_t numBytes)
@@ -597,16 +581,14 @@ void MemoryMappedFile::openInternal (const File& file, AccessMode mode, bool exc
 
     auto filename = file.getFullPathName().toUTF8();
 
-    if (mode == readWrite)
-        fileHandle = open (filename, O_CREAT | O_RDWR, 00644);
-    else
-        fileHandle = open (filename, O_RDONLY);
+    const auto flags = O_CLOEXEC | (mode == readWrite ? O_CREAT | O_RDWR : O_RDONLY);
+    const detail::PosixFileDescriptor fileHandle { open (filename, flags, 00644) };
 
-    if (fileHandle != -1)
+    if (fileHandle.isValid())
     {
         auto m = mmap (nullptr, (size_t) range.getLength(),
                        mode == readWrite ? (PROT_READ | PROT_WRITE) : PROT_READ,
-                       exclusive ? MAP_PRIVATE : MAP_SHARED, fileHandle,
+                       exclusive ? MAP_PRIVATE : MAP_SHARED, fileHandle.get(),
                        (off_t) range.getStart());
 
         if (m != MAP_FAILED)
@@ -618,9 +600,6 @@ void MemoryMappedFile::openInternal (const File& file, AccessMode mode, bool exc
         {
             range = Range<int64>();
         }
-
-        close (fileHandle);
-        fileHandle = 0;
     }
 }
 
@@ -628,9 +607,6 @@ MemoryMappedFile::~MemoryMappedFile()
 {
     if (address != nullptr)
         munmap (address, (size_t) range.getLength());
-
-    if (fileHandle != 0)
-        close (fileHandle);
 }
 
 //==============================================================================
@@ -746,7 +722,8 @@ class InterProcessLock::Pimpl
 public:
     Pimpl (const String&, int)  {}
 
-    int handle = 1, refCount = 1;  // on iOS just fake success
+    bool timedOut = false;  // on iOS just fake success
+    int refCount = 1;
 };
 
 #else
@@ -779,48 +756,49 @@ public:
     bool createLockFile (const File& file, int timeOutMillisecs)
     {
         file.create();
-        handle = open (file.getFullPathName().toUTF8(), O_RDWR);
+        handle.reset (open (file.getFullPathName().toUTF8(), O_RDWR | O_CLOEXEC));
 
-        if (handle != 0)
+        if (! handle.isValid())
+            return false;
+
+        struct flock fl;
+        zerostruct (fl);
+
+        fl.l_whence = SEEK_SET;
+        fl.l_type = F_WRLCK;
+
+        auto endTime = Time::currentTimeMillis() + timeOutMillisecs;
+
+        for (;;)
         {
-            struct flock fl;
-            zerostruct (fl);
+            auto result = fcntl (handle.get(), F_SETLK, &fl);
 
-            fl.l_whence = SEEK_SET;
-            fl.l_type = F_WRLCK;
+            if (result >= 0)
+                return true;
 
-            auto endTime = Time::currentTimeMillis() + timeOutMillisecs;
+            auto error = errno;
 
-            for (;;)
+            if (error != EINTR)
             {
-                auto result = fcntl (handle, F_SETLK, &fl);
+                if (error == EBADF || error == ENOTSUP)
+                    return false;
 
-                if (result >= 0)
-                    return true;
+                if (timeOutMillisecs == 0
+                     || (timeOutMillisecs > 0 && Time::currentTimeMillis() >= endTime))
+                    break;
 
-                auto error = errno;
-
-                if (error != EINTR)
-                {
-                    if (error == EBADF || error == ENOTSUP)
-                        return false;
-
-                    if (timeOutMillisecs == 0
-                         || (timeOutMillisecs > 0 && Time::currentTimeMillis() >= endTime))
-                        break;
-
-                    Thread::sleep (10);
-                }
+                Thread::sleep (10);
             }
         }
 
         closeFile();
+        timedOut = true;
         return true; // only false if there's a file system error. Failure to lock still returns true
     }
 
     void closeFile()
     {
-        if (handle != 0)
+        if (handle.isValid())
         {
             struct flock fl;
             zerostruct (fl);
@@ -828,15 +806,16 @@ public:
             fl.l_whence = SEEK_SET;
             fl.l_type = F_UNLCK;
 
-            while (! (fcntl (handle, F_SETLKW, &fl) >= 0 || errno != EINTR))
+            while (! (fcntl (handle.get(), F_SETLKW, &fl) >= 0 || errno != EINTR))
             {}
 
-            close (handle);
-            handle = 0;
+            handle.reset();
         }
     }
 
-    int handle = 0, refCount = 1;
+    detail::PosixFileDescriptor handle;
+    bool timedOut = false;
+    int refCount = 1;
 };
 #endif
 
@@ -856,7 +835,7 @@ bool InterProcessLock::enter (int timeOutMillisecs)
     {
         pimpl.reset (new Pimpl (name, timeOutMillisecs));
 
-        if (pimpl->handle == 0)
+        if (pimpl->timedOut)
             pimpl.reset();
     }
     else
@@ -1135,33 +1114,30 @@ public:
         jassert (File::getCurrentWorkingDirectory().getChildFile (exe).existsAsFile()
                   || ! exe.containsChar (File::getSeparatorChar()));
 
+        // A process that another thread starts must not inherit the pipe before it's marked as
+        // close-on-exec, or the output wouldn't end until that process had ended too.
+        static CriticalSection startLock;
+        const ScopedLock sl (startLock);
+
         int pipeHandles[2] = {};
 
         if (pipe (pipeHandles) == 0)
         {
+            detail::PosixFileDescriptor readEnd { pipeHandles[0] };
+            const detail::PosixFileDescriptor writeEnd { pipeHandles[1] };
+
+            for (const auto fd : pipeHandles)
+                fcntl (fd, F_SETFD, FD_CLOEXEC);
+
             auto result = fork();
 
-            if (result < 0)
-            {
-                close (pipeHandles[0]);
-                close (pipeHandles[1]);
-            }
-            else if (result == 0)
+            if (result == 0)
             {
                 // we're the child process
-                close (pipeHandles[0]);   // close the read handle
+                const detail::PosixFileDescriptor nullDevice { open ("/dev/null", O_WRONLY | O_CLOEXEC) };
 
-                if ((streamFlags & wantStdOut) != 0)
-                    dup2 (pipeHandles[1], STDOUT_FILENO); // turns the pipe into stdout
-                else
-                    dup2 (open ("/dev/null", O_WRONLY), STDOUT_FILENO);
-
-                if ((streamFlags & wantStdErr) != 0)
-                    dup2 (pipeHandles[1], STDERR_FILENO);
-                else
-                    dup2 (open ("/dev/null", O_WRONLY), STDERR_FILENO);
-
-                close (pipeHandles[1]);
+                dup2 ((streamFlags & wantStdOut) != 0 ? writeEnd.get() : nullDevice.get(), STDOUT_FILENO);
+                dup2 ((streamFlags & wantStdErr) != 0 ? writeEnd.get() : nullDevice.get(), STDERR_FILENO);
 
                 Array<char*> argv;
 
@@ -1174,23 +1150,13 @@ public:
                 execvp (exe.toRawUTF8(), argv.getRawDataPointer());
                 _exit (-1);
             }
-            else
+            else if (0 < result)
             {
                 // we're the parent process
                 childPID = result;
-                pipeHandle = pipeHandles[0];
-                close (pipeHandles[1]); // close the write handle
+                pipeHandle = std::move (readEnd);
             }
         }
-    }
-
-    ~ActiveProcess()
-    {
-        if (readHandle != nullptr)
-            fclose (readHandle);
-
-        if (pipeHandle != 0)
-            close (pipeHandle);
     }
 
     bool isRunning() noexcept
@@ -1199,18 +1165,13 @@ public:
             return false;
 
         int childState = 0;
-        auto pid = waitpid (childPID, &childState, WNOHANG);
+        const auto pid = waitpid (childPID, &childState, WNOHANG);
 
-        if (pid == 0)
-            return true;
-
-        if (WIFEXITED (childState))
-        {
+        // The state is only reported once, so later calls must not replace the exit code
+        if (0 < pid && WIFEXITED (childState))
             exitCode = WEXITSTATUS (childState);
-            return false;
-        }
 
-        return ! WIFSIGNALED (childState);
+        return pid == 0;
     }
 
     int read (void* dest, int numBytes) noexcept
@@ -1222,19 +1183,24 @@ public:
         #endif
 
         if (readHandle == nullptr && childPID != 0)
-            readHandle = fdopen (pipeHandle, "r");
+        {
+            readHandle.reset (fdopen (pipeHandle.get(), "r"));
+
+            if (readHandle != nullptr)
+                pipeHandle.release();
+        }
 
         if (readHandle != nullptr)
         {
             for (;;)
             {
-                auto numBytesRead = (int) fread (dest, 1, (size_t) numBytes, readHandle);
+                auto numBytesRead = (int) fread (dest, 1, (size_t) numBytes, readHandle.get());
 
-                if (numBytesRead > 0 || feof (readHandle))
+                if (numBytesRead > 0 || feof (readHandle.get()))
                     return numBytesRead;
 
                 // signal occurred during fread() so try again
-                if (ferror (readHandle) && errno == EINTR)
+                if (ferror (readHandle.get()) && errno == EINTR)
                     continue;
 
                 break;
@@ -1251,28 +1217,16 @@ public:
 
     uint32 getExitCode() noexcept
     {
-        if (exitCode >= 0)
-            return (uint32) exitCode;
+        if (exitCode < 0 && isRunning())
+            return 0;
 
-        if (childPID != 0)
-        {
-            int childState = 0;
-            auto pid = waitpid (childPID, &childState, WNOHANG);
-
-            if (pid >= 0 && WIFEXITED (childState))
-            {
-                exitCode = WEXITSTATUS (childState);
-                return (uint32) exitCode;
-            }
-        }
-
-        return 0;
+        return (uint32) jmax (0, exitCode);
     }
 
     int childPID = 0;
-    int pipeHandle = 0;
+    detail::PosixFileDescriptor pipeHandle;
     int exitCode = -1;
-    FILE* readHandle = {};
+    std::unique_ptr<FILE, FunctionPointerDestructor<fclose>> readHandle;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ActiveProcess)
 };
