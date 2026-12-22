@@ -523,14 +523,23 @@ public:
 
             auto actual = read (inChannel, &dst[pos], static_cast<size_t> (len - pos));
 
-            if (actual <= 0)
+            if (actual < 0)
             {
                 if (errno == EINTR)
                     continue;
 
                 // This isn't an abort condition. The transfer of the same file can continue after
                 // the next call to tryNextRead.
-                break;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    return;
+            }
+
+            if (actual <= 0)
+            {
+                if (responder != nullptr)
+                    responder->receiverHadError();
+
+                return;
             }
 
             pos += static_cast<size_t> (actual);
@@ -548,9 +557,6 @@ public:
                 }
             }
         }
-
-        if (errno != EAGAIN && errno != EWOULDBLOCK && responder != nullptr)
-            responder->receiverHadError();
     }
 
     static void sendCommand (int outChannel,
@@ -613,18 +619,20 @@ private:
     {
         auto* data = reinterpret_cast<const std::byte*> (dataIn);
 
-        while (true)
+        while (0 < numBytes)
         {
-            const auto bytesWritten = write (channel, data, numBytes);
+            const auto bytesWritten = send (channel, data, numBytes, MSG_NOSIGNAL);
 
-            if (bytesWritten != -1 || errno != EINTR)
-                break;
-
-            if (bytesWritten >= 0)
+            if (bytesWritten < 0)
             {
-                data += bytesWritten;
-                numBytes -= (size_t) bytesWritten;
+                if (errno == EINTR)
+                    continue;
+
+                break;
             }
+
+            data += bytesWritten;
+            numBytes -= (size_t) bytesWritten;
         }
     }
 
@@ -634,7 +642,7 @@ private:
             return;
 
         const auto object = JSON::fromString (String { CharPointer_UTF8 { buffer.getData() },
-                                                       lengthsBuffer.getJsonLength() });
+                                                       CharPointer_UTF8 { buffer.getData() + lengthsBuffer.getJsonLength() } });
 
         if (object.isVoid())
             return;
@@ -794,6 +802,10 @@ public:
     int entry()
     {
         CommandReceiver::setBlocking (outChannel, true);
+
+        // If WebKit's own processes inherited these, the channels would stay open after this process has died
+        for (const auto channel : { outChannel, receiver.getFd() })
+            fcntl (channel, F_SETFD, FD_CLOEXEC);
 
         {
             const ScopeGuard scope { [this] { CommandReceiver::setBlocking (receiver.getFd(), false); } };
@@ -1469,9 +1481,18 @@ public:
     {
         evaluationCallbacks.push_back (std::move (callback));
 
-        CommandReceiver::sendCommand (outChannel,
-                                      "evaluateJavascript",
-                                      *ToVar::convert (EvaluateJavascriptParams { script, callback != nullptr }));
+        if (childProcess == 0)
+        {
+            MessageManager::callAsync ([liveness = std::weak_ptr (livenessProbe), this]
+                                       {
+                                           if (liveness.lock() != nullptr)
+                                               failEvaluationCallbacks();
+                                       });
+
+            return;
+        }
+
+        sendCommand ("evaluateJavascript", *ToVar::convert (EvaluateJavascriptParams { script, callback != nullptr }));
     }
 
     void handleJavascriptEvaluationCallback (const var& paramsIn)
@@ -1499,9 +1520,10 @@ public:
             return EvaluationResult { params->hasPayload ? params->payload : var::undefined() };
         });
 
-        auto& cb = evaluationCallbacks.front();
-        NullCheckedInvocation::invoke (cb, result);
+        // The callback may delete the browser
+        const auto callback = std::move (evaluationCallbacks.front());
         evaluationCallbacks.pop_front();
+        NullCheckedInvocation::invoke (callback, result);
     }
 
     void handleResourceRequest (const var& paramsIn)
@@ -1514,7 +1536,12 @@ public:
             return;
         }
 
+        const std::weak_ptr liveness { livenessProbe };
         auto response = browser.impl->handleResourceRequest (params->path);
+
+        if (liveness.expired())
+            return;
+
         std::vector<std::byte> rawData;
 
         if (response.has_value())
@@ -1523,10 +1550,9 @@ public:
             jassert (response->data.empty());
         }
 
-        CommandReceiver::sendCommand (outChannel,
-                                      ResourceRequestResponse::key,
-                                      *ToVar::convert (ResourceRequestResponse { params->requestId, response }),
-                                      rawData);
+        sendCommand (ResourceRequestResponse::key,
+                     *ToVar::convert (ResourceRequestResponse { params->requestId, response }),
+                     rawData);
     }
 
     void setWebViewSize (int, int) override
@@ -1544,21 +1570,31 @@ public:
         if (! webKitIsAvailable)
             return;
 
+        int threadControl[2];
+
+        if (pipe2 (threadControl, O_CLOEXEC) != 0)
+        {
+            jassertfalse;
+            return;
+        }
+
+        threadControlReader.reset (threadControl[0]);
+        threadControlWriter.reset (threadControl[1]);
+
         launchChild();
 
-        [[maybe_unused]] auto ret = pipe (threadControl);
+        if (childProcess == 0)
+            return;
 
-        jassert (ret == 0);
+        CommandReceiver::setBlocking (inChannel.get(),           true);
+        CommandReceiver::setBlocking (outChannel.get(),          true);
+        CommandReceiver::setBlocking (threadControlReader.get(), false);
+        CommandReceiver::setBlocking (threadControlWriter.get(), true);
 
-        CommandReceiver::setBlocking (inChannel,        true);
-        CommandReceiver::setBlocking (outChannel,       true);
-        CommandReceiver::setBlocking (threadControl[0], false);
-        CommandReceiver::setBlocking (threadControl[1], true);
-
-        CommandReceiver::sendCommand (outChannel, "init", *ToVar::convert (initialisationData));
+        sendCommand ("init", *ToVar::convert (initialisationData));
 
         unsigned long windowHandle;
-        auto actual = read (inChannel, &windowHandle, sizeof (windowHandle));
+        auto actual = read (inChannel.get(), &windowHandle, sizeof (windowHandle));
 
         if (actual != (ssize_t) sizeof (windowHandle))
         {
@@ -1566,10 +1602,10 @@ public:
             return;
         }
 
-        receiver = std::make_unique<CommandReceiver> (static_cast<Responder*> (this), inChannel);
+        receiver = std::make_unique<CommandReceiver> (static_cast<Responder*> (this), inChannel.get());
 
-        pfds.push_back ({ threadControl[0],  POLLIN, 0 });
-        pfds.push_back ({ receiver->getFd(), POLLIN, 0 });
+        pfds.push_back ({ threadControlReader.get(), POLLIN, 0 });
+        pfds.push_back ({ receiver->getFd(),         POLLIN, 0 });
 
         startThread();
 
@@ -1591,7 +1627,7 @@ public:
 
             for (;;)
             {
-                ret = write (threadControl[1], &ignore, 1);
+                ret = write (threadControlWriter.get(), &ignore, 1);
 
                 if (ret != -1 || errno != EINTR)
                     break;
@@ -1603,7 +1639,7 @@ public:
 
         if (childProcess != 0)
         {
-            CommandReceiver::sendCommand (outChannel, "quit", {});
+            sendCommand ("quit", {});
             killChild();
         }
     }
@@ -1611,9 +1647,6 @@ public:
     //==============================================================================
     void goToURL (const String& url, const StringArray* headers, const MemoryBlock* postData) override
     {
-        if (! webKitIsAvailable)
-            return;
-
         DynamicObject::Ptr params = new DynamicObject;
 
         params->setProperty ("url", url);
@@ -1624,13 +1657,13 @@ public:
         if (postData != nullptr)
             params->setProperty ("postData", var (*postData));
 
-        CommandReceiver::sendCommand (outChannel, "goToURL", var (params.get()));
+        sendCommand ("goToURL", var (params.get()));
     }
 
-    void goBack() override    { if (webKitIsAvailable) CommandReceiver::sendCommand (outChannel, "goBack",    {}); }
-    void goForward() override { if (webKitIsAvailable) CommandReceiver::sendCommand (outChannel, "goForward", {}); }
-    void refresh() override   { if (webKitIsAvailable) CommandReceiver::sendCommand (outChannel, "refresh",   {}); }
-    void stop() override      { if (webKitIsAvailable) CommandReceiver::sendCommand (outChannel, "stop",      {}); }
+    void goBack() override    { sendCommand ("goBack",    {}); }
+    void goForward() override { sendCommand ("goForward", {}); }
+    void refresh() override   { sendCommand ("refresh",   {}); }
+    void stop() override      { sendCommand ("stop",      {}); }
 
     void resized()
     {
@@ -1639,6 +1672,27 @@ public:
     }
 
 private:
+    void sendCommand (const String& command, const var& params, Span<const std::byte> payload = {}) const
+    {
+        if (childProcess != 0)
+            CommandReceiver::sendCommand (outChannel.get(), command, params, payload);
+    }
+
+    void failEvaluationCallbacks()
+    {
+        using Error = EvaluationResult::Error;
+
+        const std::weak_ptr liveness { livenessProbe };
+
+        for (const auto& callback : std::exchange (evaluationCallbacks, {}))
+        {
+            NullCheckedInvocation::invoke (callback, EvaluationResult { Error { Error::Type::unknown, {} } });
+
+            if (liveness.expired())
+                return;
+        }
+    }
+
     //==============================================================================
     void killChild()
     {
@@ -1646,42 +1700,57 @@ private:
         {
             xembed = nullptr;
 
-            int status = 0, result = 0;
+            // An error means that the process has already been reaped, so its id may belong to another one
+            const auto hasExited = [this] { return waitpid (childProcess, nullptr, WNOHANG) != 0; };
 
-            result = waitpid (childProcess, &status, WNOHANG);
-            for (int i = 0; i < 15 && (! WIFEXITED (status) || result != childProcess); ++i)
+            auto exited = hasExited();
+
+            for (int i = 0; i < 15 && ! exited; ++i)
             {
                 Thread::sleep (100);
-                result = waitpid (childProcess, &status, WNOHANG);
+                exited = hasExited();
             }
 
-            // clean-up any zombies
-            status = 0;
-            if (! WIFEXITED (status) || result != childProcess)
+            if (! exited)
             {
-                for (;;)
-                {
-                    kill (childProcess, SIGTERM);
-                    waitpid (childProcess, &status, 0);
+                kill (childProcess, SIGTERM);
 
-                    if (WIFEXITED (status) || WIFSIGNALED (status) || WIFSTOPPED (status))
-                        break;
+                while (waitpid (childProcess, nullptr, 0) < 0 && errno == EINTR)
+                {
                 }
             }
 
             childProcess = 0;
+
+            inChannel.reset();
+            outChannel.reset();
+            threadControlReader.reset();
+            threadControlWriter.reset();
         }
     }
 
     void launchChild()
     {
-        int inPipe[2], outPipe[2];
+        int fromChild[2], toChild[2];
 
-        [[maybe_unused]] auto ret = pipe (inPipe);
-        jassert (ret == 0);
+        // Unlike a pipe, a socket can be written to without raising SIGPIPE when the other end is closed
+        if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fromChild) != 0)
+        {
+            jassertfalse;
+            return;
+        }
 
-        ret = pipe (outPipe);
-        jassert (ret == 0);
+        inChannel.reset (fromChild[0]);
+        const detail::PosixFileDescriptor childOutChannel { fromChild[1] };
+
+        if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, toChild) != 0)
+        {
+            jassertfalse;
+            return;
+        }
+
+        outChannel.reset (toChild[1]);
+        const detail::PosixFileDescriptor childInChannel { toChild[0] };
 
         std::vector<String> arguments;
 
@@ -1709,8 +1778,8 @@ private:
 
         arguments.emplace_back (File::getSpecialLocation (File::currentExecutableFile).getFullPathName());
         arguments.emplace_back ("--juce-gtkwebkitfork-child");
-        arguments.emplace_back (outPipe[0]);
-        arguments.emplace_back (inPipe [1]);
+        arguments.emplace_back (childInChannel.get());
+        arguments.emplace_back (childOutChannel.get());
 
         if (userAgent.isNotEmpty())
             arguments.emplace_back (userAgent);
@@ -1725,8 +1794,11 @@ private:
 
         if (pid == 0)
         {
-            close (inPipe[0]);
-            close (outPipe[1]);
+            inChannel.reset();
+            outChannel.reset();
+
+            for (const auto channel : { childInChannel.get(), childOutChannel.get() })
+                fcntl (channel, F_SETFD, 0);
 
             if (JUCEApplicationBase::isStandaloneApp())
             {
@@ -1746,16 +1818,11 @@ private:
                #endif
             }
 
-            exit (0);
+            _exit (EXIT_FAILURE);
         }
 
-        close (inPipe[1]);
-        close (outPipe[0]);
-
-        inChannel  = inPipe[0];
-        outChannel = outPipe[1];
-
-        childProcess = pid;
+        if (0 < pid)
+            childProcess = pid;
     }
 
     void run() override
@@ -1780,7 +1847,7 @@ private:
     bool shouldExit()
     {
         char ignore;
-        auto result = read (threadControl[0], &ignore, 1);
+        auto result = read (threadControlReader.get(), &ignore, 1);
 
         return (result != -1 || (errno != EAGAIN && errno != EWOULDBLOCK));
     }
@@ -1811,12 +1878,18 @@ private:
 
         if (decision_id != 0)
         {
+            const std::weak_ptr liveness { livenessProbe };
+            const auto allow = browser.pageAboutToLoad (url);
+
+            if (liveness.expired())
+                return;
+
             DynamicObject::Ptr params = new DynamicObject;
 
             params->setProperty ("decision_id", decision_id);
-            params->setProperty ("allow", browser.pageAboutToLoad (url));
+            params->setProperty ("allow", allow);
 
-            CommandReceiver::sendCommand (outChannel, "decision", var (params.get()));
+            sendCommand ("decision", var (params.get()));
         }
     }
 
@@ -1824,7 +1897,9 @@ private:
     {
         String error = params.getProperty ("error", "Unknown error");
 
-        if (browser.pageLoadHadNetworkError (error))
+        const std::weak_ptr liveness { livenessProbe };
+
+        if (browser.pageLoadHadNetworkError (error) && ! liveness.expired())
             goToURL (String ("data:text/plain,") + error, nullptr, nullptr);
     }
 
@@ -1837,7 +1912,19 @@ private:
                                    });
     }
 
-    void receiverHadError() override {}
+    void receiverHadError() override
+    {
+        signalThreadShouldExit();
+
+        MessageManager::callAsync ([liveness = std::weak_ptr (livenessProbe), this]
+                                   {
+                                       if (liveness.lock() == nullptr)
+                                           return;
+
+                                       quit();
+                                       failEvaluationCallbacks();
+                                   });
+    }
 
     //==============================================================================
     bool webKitIsAvailable = false;
@@ -1845,8 +1932,8 @@ private:
     WebBrowserComponent& browser;
     String userAgent;
     std::unique_ptr<CommandReceiver> receiver;
-    int childProcess = 0, inChannel = 0, outChannel = 0;
-    int threadControl[2];
+    int childProcess = 0;
+    detail::PosixFileDescriptor inChannel, outChannel, threadControlReader, threadControlWriter;
     std::unique_ptr<XEmbedComponent> xembed;
     std::shared_ptr<int> livenessProbe = std::make_shared<int> (0);
     std::vector<pollfd> pfds;

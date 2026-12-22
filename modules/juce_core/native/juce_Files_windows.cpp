@@ -383,7 +383,7 @@ Result File::createDirectoryInternal (const String& fileName) const
 }
 
 //==============================================================================
-int64 juce_fileSetPosition (void* handle, int64 pos)
+int64 juce_fileSetPosition (const detail::NativeFileHandle& handle, int64 pos)
 {
     LARGE_INTEGER li;
     li.QuadPart = pos;
@@ -431,21 +431,23 @@ void FileOutputStream::openHandle()
                          GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
-    if (h != INVALID_HANDLE_VALUE)
+    if (h == INVALID_HANDLE_VALUE)
     {
-        LARGE_INTEGER li;
-        li.QuadPart = 0;
-        li.LowPart = SetFilePointer (h, 0, &li.HighPart, FILE_END);
-
-        if (li.LowPart != INVALID_SET_FILE_POINTER)
-        {
-            fileHandle = (void*) h;
-            currentPosition = li.QuadPart;
-            return;
-        }
+        status = WindowsFileHelpers::getResultForLastError();
+        return;
     }
 
-    status = WindowsFileHelpers::getResultForLastError();
+    LARGE_INTEGER end{};
+
+    if (! SetFilePointerEx (h, {}, &end, FILE_END))
+    {
+        status = WindowsFileHelpers::getResultForLastError();
+        CloseHandle (h);
+        return;
+    }
+
+    fileHandle = (void*) h;
+    currentPosition = end.QuadPart;
 }
 
 void FileOutputStream::closeHandle()
