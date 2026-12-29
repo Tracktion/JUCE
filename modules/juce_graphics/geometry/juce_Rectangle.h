@@ -572,7 +572,14 @@ public:
     }
 
     //==============================================================================
-    /** Returns the nearest point to the specified point that lies within this rectangle. */
+    /** Returns the nearest point to the specified point that lies inside this rectangle or
+        on one of its edges.
+
+        The result can lie on the right or bottom edge, both of which are outside the
+        rectangle.
+
+        @see contains, containsIncludingEdges
+    */
     Point<ValueType> getConstrainedPoint (Point<ValueType> point) const noexcept
     {
         return { jlimit (pos.x, pos.x + w, point.x),
@@ -629,44 +636,74 @@ public:
     /** Returns true if the two rectangles are not identical. */
     bool operator!= (const Rectangle& other) const noexcept     { return ! operator== (other); }
 
-    /** Returns true if this coordinate is inside the rectangle. */
+    /** Returns true if this coordinate is inside the rectangle.
+
+        The left and top edges are inside the rectangle and the right and bottom edges are
+        outside it, so a coordinate on the edge shared by two adjacent rectangles is inside
+        only one of them.
+
+        @see containsIncludingEdges
+    */
     bool contains (ValueType xCoord, ValueType yCoord) const noexcept
     {
-        return xCoord >= pos.x && yCoord >= pos.y && xCoord < pos.x + w && yCoord < pos.y + h;
+        return pos.x <= xCoord && xCoord < pos.x + w
+            && pos.y <= yCoord && yCoord < pos.y + h;
     }
 
-    /** Returns true if this coordinate is inside the rectangle. */
+    /** Returns true if this coordinate is inside the rectangle.
+
+        The left and top edges are inside the rectangle and the right and bottom edges are
+        outside it, so a coordinate on the edge shared by two adjacent rectangles is inside
+        only one of them.
+
+        @see containsIncludingEdges
+    */
     bool contains (Point<ValueType> point) const noexcept
     {
-        return point.x >= pos.x && point.y >= pos.y && point.x < pos.x + w && point.y < pos.y + h;
+        return pos.x <= point.x && point.x < pos.x + w
+            && pos.y <= point.y && point.y < pos.y + h;
     }
 
-    /** Returns true if this other rectangle is completely inside this one. */
+    /** Returns true if this coordinate is inside the rectangle or on one of its edges.
+
+        @see contains, getConstrainedPoint
+    */
+    bool containsIncludingEdges (Point<ValueType> point) const noexcept
+    {
+        return pos.x <= point.x && point.x <= pos.x + w
+            && pos.y <= point.y && point.y <= pos.y + h;
+    }
+
+    /** Returns true if this other rectangle is completely inside this one.
+
+        The other rectangle's edges can lie on this rectangle's edges, so a rectangle
+        contains itself.
+    */
     bool contains (Rectangle other) const noexcept
     {
-        return pos.x <= other.pos.x && pos.y <= other.pos.y
-            && pos.x + w >= other.pos.x + other.w && pos.y + h >= other.pos.y + other.h;
+        return pos.x <= other.pos.x && other.pos.x + other.w <= pos.x + w
+            && pos.y <= other.pos.y && other.pos.y + other.h <= pos.y + h;
     }
 
     /** Returns true if any part of another rectangle overlaps this one. */
     bool intersects (Rectangle other) const noexcept
     {
-        return pos.x + w > other.pos.x
-            && pos.y + h > other.pos.y
-            && pos.x < other.pos.x + other.w
-            && pos.y < other.pos.y + other.h
+        return pos.x < other.pos.x + other.w && other.pos.x < pos.x + w
+            && pos.y < other.pos.y + other.h && other.pos.y < pos.y + h
             && w > ValueType() && h > ValueType()
             && other.w > ValueType() && other.h > ValueType();
     }
 
-    /** Returns true if any part of the given line lies inside this rectangle. */
+    /** Returns true if any part of the given line lies inside this rectangle or on one of
+        its edges.
+    */
     bool intersects (const Line<ValueType>& line) const noexcept
     {
-        return contains (line.getStart()) || contains (line.getEnd())
-                || line.intersects (Line<ValueType> (getTopLeft(),     getTopRight()))
-                || line.intersects (Line<ValueType> (getTopRight(),    getBottomRight()))
-                || line.intersects (Line<ValueType> (getBottomRight(), getBottomLeft()))
-                || line.intersects (Line<ValueType> (getBottomLeft(),  getTopLeft()));
+        return containsIncludingEdges (line.getStart()) || containsIncludingEdges (line.getEnd())
+            || line.intersects (Line<ValueType> (getTopLeft(),     getTopRight()))
+            || line.intersects (Line<ValueType> (getTopRight(),    getBottomRight()))
+            || line.intersects (Line<ValueType> (getBottomRight(), getBottomLeft()))
+            || line.intersects (Line<ValueType> (getBottomLeft(),  getTopLeft()));
     }
 
     /** Returns the region that is the overlap between this and another rectangle.
@@ -749,7 +786,7 @@ public:
     bool enlargeIfAdjacent (Rectangle other) noexcept
     {
         if (exactlyEqual (pos.x, other.pos.x) && exactlyEqual (getRight(), other.getRight())
-             && (other.getBottom() >= pos.y && other.pos.y <= getBottom()))
+             && (pos.y <= other.getBottom() && other.pos.y <= getBottom()))
         {
             auto newY = jmin (pos.y, other.pos.y);
             h = jmax (getBottom(), other.getBottom()) - newY;
@@ -758,7 +795,7 @@ public:
         }
 
         if (exactlyEqual (pos.y, other.pos.y) && exactlyEqual (getBottom(), other.getBottom())
-             && (other.getRight() >= pos.x && other.pos.x <= getRight()))
+             && (pos.x <= other.getRight() && other.pos.x <= getRight()))
         {
             auto newX = jmin (pos.x, other.pos.x);
             w = jmax (getRight(), other.getRight()) - newX;
@@ -779,13 +816,13 @@ public:
     {
         int inside = 0;
         auto otherR = other.getRight();
-        if (pos.x >= other.pos.x && pos.x < otherR) inside = 1;
+        if (other.pos.x <= pos.x && pos.x < otherR) inside = 1;
         auto otherB = other.getBottom();
-        if (pos.y >= other.pos.y && pos.y < otherB) inside |= 2;
+        if (other.pos.y <= pos.y && pos.y < otherB) inside |= 2;
         auto r = pos.x + w;
-        if (r >= other.pos.x && r < otherR) inside |= 4;
+        if (other.pos.x <= r && r < otherR) inside |= 4;
         auto b = pos.y + h;
-        if (b >= other.pos.y && b < otherB) inside |= 8;
+        if (other.pos.y <= b && b < otherB) inside |= 8;
 
         switch (inside)
         {
